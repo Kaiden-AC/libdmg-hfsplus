@@ -245,8 +245,16 @@ static int rawFileWrite(io_func* io,off_t location, size_t size, void *buffer) {
 	volume = rawFile->volume;
 	blockSize = volume->volumeHeader->blockSize;
 
-	if(rawFile->forkData->logicalSize < (location + size)) {
-		ASSERT(allocate(rawFile, location + size), "allocate");
+	if(rawFile->forkData->logicalSize < (location + size) && !allocate(rawFile, location + size)) {
+		uint64_t needed = ((uint64_t)(location + size) + blockSize - 1) / blockSize;
+		/* Exit status 2 tells the fit planner to retry with a larger image. */
+		if(needed > rawFile->forkData->totalBlocks &&
+		   needed - rawFile->forkData->totalBlocks > volume->volumeHeader->freeBlocks) {
+			fflush(stdout);
+			fprintf(stderr, "error: no space left in volume\n");
+			exit(2);
+		}
+		ASSERT(FALSE, "allocate");
 	}
 
 	extent = rawFile->extents;
