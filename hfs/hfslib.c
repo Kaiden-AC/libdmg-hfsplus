@@ -614,7 +614,7 @@ void displayFolder(HFSCatalogNodeID folderID, Volume* volume) {
 
 		date = localtime(&fileTime);
 		if(date != NULL) {
-			printf("%2d/%2d/%4d %02d:%02d ", date->tm_mon, date->tm_mday, date->tm_year + 1900, date->tm_hour, date->tm_min);
+			printf("%2d/%2d/%4d %02d:%02d ", date->tm_mon + 1, date->tm_mday, date->tm_year + 1900, date->tm_hour, date->tm_min);
 		} else {
 			printf("                 ");
 		}
@@ -649,7 +649,7 @@ void displayFileLSLine(Volume* volume, HFSPlusCatalogFile* file, const char* nam
 	fileTime = APPLE_TO_UNIX_TIME(file->contentModDate);
 	date = localtime(&fileTime);
 	if(date != NULL) {
-		printf("%2d/%2d/%4d %2d:%02d ", date->tm_mon, date->tm_mday, date->tm_year + 1900, date->tm_hour, date->tm_min);
+		printf("%2d/%2d/%4d %02d:%02d ", date->tm_mon + 1, date->tm_mday, date->tm_year + 1900, date->tm_hour, date->tm_min);
 	} else {
 		printf("                 ");
 	}
@@ -804,7 +804,7 @@ static int tarWrite(Volume* volume, const char* name, FILE* data, const char* ta
 }
 
 static int tarExtract(Volume* volume, char* name, const char* target, char type,
-		uint64_t mode, uint64_t uid, uint64_t gid, FILE* data, off_t size) {
+		uint64_t mode, uint64_t uid, uint64_t gid, uint64_t mtime, FILE* data, off_t size) {
 	HFSPlusCatalogRecord* record;
 	HFSPlusBSDInfo* permissions;
 	int exists;
@@ -839,9 +839,11 @@ static int tarExtract(Volume* volume, char* name, const char* target, char type,
 	if(!record) return FALSE;
 	if(record->recordType == kHFSPlusFolderRecord) {
 		permissions = &((HFSPlusCatalogFolder*)record)->permissions;
+		((HFSPlusCatalogFolder*)record)->contentModDate = (uint32_t)UNIX_TO_APPLE_TIME(mtime);
 	} else if(record->recordType == kHFSPlusFileRecord) {
 		HFSPlusCatalogFile* file = (HFSPlusCatalogFile*)record;
 		permissions = &file->permissions;
+		file->contentModDate = (uint32_t)UNIX_TO_APPLE_TIME(mtime);
 		if(type == '2') {
 			permissions->fileMode = S_IFLNK;
 			file->userInfo.fileType = kSymLinkFileType;
@@ -864,15 +866,18 @@ static int tarExtract(Volume* volume, char* name, const char* target, char type,
 static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 	off_t length = tarFile->getLength(tarFile);
 	uint64_t offset = 0;
+	uint64_t needed = 0;
+	uint32_t blockSize;
 	char longName[TAR_PATH_SIZE] = {0};
 	char longLink[1024] = {0};
 	int haveName = FALSE, haveLink = FALSE;
 	if(length < 0 || (uint64_t)length % 512) return FALSE;
+	blockSize = volume->volumeHeader->blockSize;
 	while(offset < (uint64_t)length) {
 		unsigned char block[512];
 		unsigned char buffer[65536];
 		char name[TAR_PATH_SIZE], target[1024];
-		uint64_t size, mode, uid, gid, checksum, padded, pos;
+		uint64_t size, mode, uid, gid, mtime, checksum, padded, pos;
 		unsigned int sum = 0;
 		int signedSum = 0;
 		size_t i;
@@ -889,6 +894,14 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 				for(i = 0; i < count; i++) if(buffer[i]) return FALSE;
 				pos += count;
 			}
+			if(!extract && needed > volume->volumeHeader->freeBlocks) {
+				/* Refuse before the first write instead of failing with a
+				 * half-applied volume. Catalog and B-tree growth for the
+				 * entries is not counted; keep some headroom. */
+				fprintf(stderr, "untar: archive needs %" PRIu64 " blocks; volume has %u free\n",
+					needed, volume->volumeHeader->freeBlocks);
+				return FALSE;
+			}
 			return TRUE;
 		}
 		if(!tarNumber(block + 148, 8, &checksum)) return FALSE;
@@ -901,7 +914,8 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 		if(!tarNumber(block + 124, 12, &size) ||
 		   !tarNumber(block + 100, 8, &mode) || mode > 07777 ||
 		   !tarNumber(block + 108, 8, &uid) || uid > UINT32_MAX ||
-		   !tarNumber(block + 116, 8, &gid) || gid > UINT32_MAX) return FALSE;
+		   !tarNumber(block + 116, 8, &gid) || gid > UINT32_MAX ||
+		   !tarNumber(block + 136, 12, &mtime) || mtime > 0x7FFFFFFF) return FALSE;
 		if(size > (uint64_t)length - offset - 512) return FALSE;
 		padded = size + ((512 - size % 512) % 512);
 		if(padded < size || padded > (uint64_t)length - offset - 512) return FALSE;
@@ -934,6 +948,11 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 		haveName = haveLink = FALSE;
 		if(!name[0] || !tarPath(name) || (!name[0] && type != '5') ||
 		   (type == '2' && !target[0])) return FALSE;
+		if(!extract && blockSize != 0) {
+			/* Total content footprint, so capacity is refused up front. */
+			uint64_t footprint = (type == '2') ? strlen(target) : ((type == '0') ? size : 0);
+			needed += (footprint + blockSize - 1) / blockSize;
+		}
 		if(extract && type == '0') {
 			staging = tmpfile();
 			if(!staging) return FALSE;
@@ -951,7 +970,7 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 			fclose(staging);
 			return FALSE;
 		}
-		if(extract && name[0] && !tarExtract(volume, name, target, type, mode, uid, gid, staging, (off_t)size)) {
+		if(extract && name[0] && !tarExtract(volume, name, target, type, mode, uid, gid, mtime, staging, (off_t)size)) {
 			fprintf(stderr, "untar: cannot extract %s\n", name);
 			if(staging) fclose(staging);
 			return FALSE;
@@ -977,4 +996,383 @@ int hfs_untar_checked(Volume* volume, AbstractFile* tarFile) {
 
 void hfs_untar(Volume* volume, AbstractFile* tarFile) {
 	(void)hfs_untar_checked(volume, tarFile);
+}
+
+/* --------------------------------------------------------------------
+ * Archive writing: the inverse of hfs_untar_checked. Emits USTAR headers
+ * with GNU long-name/long-link extensions for oversized fields, exactly
+ * the shapes the checked reader accepts. Paths in the archive are
+ * relative to the volume root so that untar restores them in place.
+ * -------------------------------------------------------------------- */
+
+static int tarPutNumber(char* field, size_t len, uint64_t value) {
+	uint64_t capacity = 1;
+	size_t i;
+
+	for(i = 1; i < len; i++) {
+		capacity *= 8;
+	}
+
+	if(value < capacity) {
+		char* p = field + len - 1;
+		*p = '\0';
+		do {
+			*--p = (char)('0' + (value % 8));
+			value /= 8;
+		} while(value);
+		while(p > field) {
+			*--p = '0';
+		}
+	} else {
+		/* GNU base-256, positive values only, as read by tarNumber. */
+		if(len < 2 || value >= (UINT64_C(1) << (8 * (len - 1) + 6))) {
+			return FALSE;
+		}
+		field[0] = (char)(0x80 | ((value >> (8 * (len - 1))) & 0x3F));
+		for(i = 1; i < len; i++) {
+			field[i] = (char)((value >> (8 * (len - 1 - i))) & 0xFF);
+		}
+	}
+	return TRUE;
+}
+
+static void tarFinishHeader(unsigned char block[512]) {
+	unsigned int sum = 0;
+	size_t i;
+
+	memset(block + 148, ' ', 8);
+	for(i = 0; i < 512; i++) {
+		sum += block[i];
+	}
+	/* six octal digits, then NUL and space, like GNU tar writes */
+	block[148] = '0' + (char)((sum >> 15) & 7);
+	block[149] = '0' + (char)((sum >> 12) & 7);
+	block[150] = '0' + (char)((sum >> 9) & 7);
+	block[151] = '0' + (char)((sum >> 6) & 7);
+	block[152] = '0' + (char)((sum >> 3) & 7);
+	block[153] = '0' + (char)(sum & 7);
+	block[154] = '\0';
+	block[155] = ' ';
+}
+
+static int tarWriteHeaderBlock(AbstractFile* out, const char* name, uint64_t mode, uint32_t uid, uint32_t gid,
+	uint64_t size, uint64_t mtime, char type, const char* linkname) {
+	unsigned char block[512];
+	size_t length;
+
+	memset(block, 0, sizeof(block));
+
+	length = strlen(name);
+	if(length > 99) {
+		/* The preceding GNU long-name entry carries the full name; the
+		 * header field holds a truncated copy, like GNU tar writes. */
+		length = 99;
+	}
+	memcpy(block, name, length);
+
+	if(!tarPutNumber((char*)block + 100, 8, mode & 07777) ||
+	   !tarPutNumber((char*)block + 108, 8, uid) ||
+	   !tarPutNumber((char*)block + 116, 8, gid) ||
+	   !tarPutNumber((char*)block + 124, 12, size) ||
+	   !tarPutNumber((char*)block + 136, 12, mtime)) {
+		return FALSE;
+	}
+
+	block[156] = (unsigned char)type;
+	if(linkname != NULL) {
+		length = strlen(linkname);
+		if(length > 99) {
+			/* The preceding GNU long-link entry carries the full target. */
+			length = 99;
+		}
+		memcpy(block + 157, linkname, length);
+	}
+
+	memcpy(block + 257, "ustar", 6);
+	memcpy(block + 263, "00", 2);
+
+	tarFinishHeader(block);
+	return out->write(out, block, 512) == 512;
+}
+
+/* GNU long-name/long-link extension entry: the payload includes the NUL
+ * and the size counts it, which is what the checked reader requires. */
+static int tarWriteLongEntry(AbstractFile* out, char type, const char* value) {
+	size_t size = strlen(value) + 1;
+	unsigned char block[512];
+	unsigned char pad[512];
+	size_t padded;
+
+	memset(block, 0, sizeof(block));
+	memcpy(block, "././@LongLink", sizeof("././@LongLink") - 1);
+	if(!tarPutNumber((char*)block + 100, 8, 0644) ||
+	   !tarPutNumber((char*)block + 124, 12, (uint64_t)size)) {
+		return FALSE;
+	}
+	block[156] = (unsigned char)type;
+	memcpy(block + 257, "ustar", 6);
+	memcpy(block + 263, "00", 2);
+	tarFinishHeader(block);
+	if(out->write(out, block, 512) != 512) {
+		return FALSE;
+	}
+
+	memset(pad, 0, sizeof(pad));
+	memcpy(pad, value, size - 1);
+	padded = (size + 511) & ~((size_t)512 - 1);
+	return out->write(out, pad, padded) == padded;
+}
+
+static int tarEntry(AbstractFile* out, const char* name, uint64_t mode, uint32_t uid, uint32_t gid,
+	uint64_t size, uint64_t mtime, char type, const char* linkname) {
+	if(strlen(name) > 99 && !tarWriteLongEntry(out, 'L', name)) {
+		return FALSE;
+	}
+	if(linkname != NULL && strlen(linkname) > 99 && !tarWriteLongEntry(out, 'K', linkname)) {
+		return FALSE;
+	}
+	return tarWriteHeaderBlock(out, name, mode, uid, gid, size, mtime, type, linkname);
+}
+
+static uint64_t tarFileSize(Volume* volume, HFSPlusCatalogFile* file) {
+	if(file->permissions.ownerFlags & UF_COMPRESSED) {
+		HFSPlusDecmpfs* decmpfs;
+		uint64_t size;
+		size_t attrSize = getAttribute(volume, file->fileID, "com.apple.decmpfs", (uint8_t**)(&decmpfs));
+		if(attrSize < sizeof(HFSPlusDecmpfs)) {
+			return 0;
+		}
+		flipHFSPlusDecmpfs(decmpfs);
+		size = decmpfs->size;
+		free(decmpfs);
+		return size;
+	}
+	return file->dataFork.logicalSize;
+}
+
+static int tarFileContent(Volume* volume, HFSPlusCatalogFile* file, uint64_t logicalSize, AbstractFile* out) {
+	io_func* io;
+	unsigned char* buffer;
+	uint64_t position = 0;
+	int ok = TRUE;
+	static const unsigned char zero[512];
+
+	if(logicalSize == 0) {
+		return TRUE;
+	}
+
+	if(file->permissions.ownerFlags & UF_COMPRESSED) {
+		io = openHFSPlusCompressed(volume, file);
+	} else {
+		io = openRawFile(file->fileID, &file->dataFork, (HFSPlusCatalogRecord*)file, volume);
+	}
+	if(io == NULL) {
+		return FALSE;
+	}
+
+	buffer = (unsigned char*) malloc(BUFSIZE);
+	if(buffer == NULL) {
+		CLOSE(io);
+		return FALSE;
+	}
+
+	while(position < logicalSize) {
+		size_t chunk = (logicalSize - position) > BUFSIZE ? BUFSIZE : (size_t)(logicalSize - position);
+		if(!READ(io, (off_t)position, chunk, buffer) || out->write(out, buffer, chunk) != chunk) {
+			ok = FALSE;
+			break;
+		}
+		position += chunk;
+	}
+	CLOSE(io);
+	free(buffer);
+
+	if(ok && (logicalSize % 512) != 0) {
+		size_t pad = 512 - (logicalSize % 512);
+		if(out->write(out, zero, pad) != pad) {
+			ok = FALSE;
+		}
+	}
+	return ok;
+}
+
+static int tarSymlinkTarget(Volume* volume, HFSPlusCatalogFile* file, char* target, size_t capacity) {
+	io_func* io;
+	uint64_t size = file->dataFork.logicalSize;
+	int ok;
+
+	if(size == 0 || size >= capacity) {
+		return FALSE;
+	}
+
+	io = openRawFile(file->fileID, &file->dataFork, (HFSPlusCatalogRecord*)file, volume);
+	if(io == NULL) {
+		return FALSE;
+	}
+	ok = READ(io, 0, (size_t)size, target);
+	CLOSE(io);
+
+	if(ok) {
+		target[size] = '\0';
+		if(strlen(target) != size) {
+			/* embedded NUL: not a clean symlink target */
+			return FALSE;
+		}
+	}
+	return ok;
+}
+
+static int tarWalkFolder(Volume* volume, HFSCatalogNodeID folderID, const char* prefix, AbstractFile* out);
+
+static int tarWalkEntry(Volume* volume, CatalogRecordList* list, const char* prefix, const char* name, AbstractFile* out) {
+	size_t length = strlen(prefix) + strlen(name) + 2;
+	char* entry = (char*) malloc(length);
+	int ok;
+
+	if(entry == NULL) {
+		return FALSE;
+	}
+	if(prefix[0] != '\0') {
+		sprintf(entry, "%s/%s", prefix, name);
+	} else {
+		strcpy(entry, name);
+	}
+
+	if(list->record->recordType == kHFSPlusFolderRecord) {
+		HFSPlusCatalogFolder* folder = (HFSPlusCatalogFolder*)list->record;
+		ok = tarEntry(out, entry, folder->permissions.fileMode, folder->permissions.ownerID, folder->permissions.groupID,
+			0, APPLE_TO_UNIX_TIME(folder->contentModDate), '5', NULL);
+		if(ok) {
+			ok = tarWalkFolder(volume, folder->folderID, entry, out);
+		}
+	} else if(list->record->recordType == kHFSPlusFileRecord) {
+		HFSPlusCatalogFile* file = (HFSPlusCatalogFile*)list->record;
+		if((file->permissions.fileMode & S_IFMT) == S_IFLNK) {
+			char target[1024];
+			ok = tarSymlinkTarget(volume, file, target, sizeof(target));
+			if(ok) {
+				ok = tarEntry(out, entry, file->permissions.fileMode, file->permissions.ownerID, file->permissions.groupID,
+					0, APPLE_TO_UNIX_TIME(file->contentModDate), '2', target);
+			} else {
+				fprintf(stderr, "tar: cannot read symlink %s\n", entry);
+			}
+		} else {
+			uint64_t size = tarFileSize(volume, file);
+			ok = tarEntry(out, entry, file->permissions.fileMode, file->permissions.ownerID, file->permissions.groupID,
+				size, APPLE_TO_UNIX_TIME(file->contentModDate), '0', NULL);
+			if(ok) {
+				ok = tarFileContent(volume, file, size, out);
+			}
+		}
+	} else {
+		ok = TRUE;
+	}
+
+	free(entry);
+	return ok;
+}
+
+static int tarWalkFolder(Volume* volume, HFSCatalogNodeID folderID, const char* prefix, AbstractFile* out) {
+	CatalogRecordList* list;
+	CatalogRecordList* theList;
+	int ok = TRUE;
+
+	theList = list = getFolderContents(folderID, volume);
+
+	while(list != NULL && ok) {
+		char* name = unicodeToAscii(&list->name);
+		if(name[0] == '\0' || strncmp(name, ".HFS+ Private Directory Data", sizeof(".HFS+ Private Directory Data") - 1) == 0) {
+			free(name);
+			list = list->next;
+			continue;
+		}
+		ok = tarWalkEntry(volume, list, prefix, name, out);
+		free(name);
+		list = list->next;
+	}
+
+	releaseCatalogRecordList(theList);
+	return ok;
+}
+
+int hfs_tar_checked(Volume* volume, const char* path, AbstractFile* output) {
+	HFSPlusCatalogRecord* record;
+	char prefix[1024];
+	const char* src;
+	char* dst;
+	int isRoot;
+	static const unsigned char end[1024];
+	int ok;
+
+	if(!volume || !output || !output->write) {
+		return FALSE;
+	}
+
+	/* Entry paths are volume-root-relative; untar restores them in place. */
+	src = path;
+	while(*src == '/') {
+		src++;
+	}
+	dst = prefix;
+	while(*src != '\0' && (size_t)(dst - prefix) < (sizeof(prefix) - 1)) {
+		*dst++ = *src++;
+	}
+	*dst = '\0';
+	while(dst > prefix && dst[-1] == '/') {
+		*--dst = '\0';
+	}
+	isRoot = (prefix[0] == '\0');
+
+	record = getRecordFromPath(path, volume, NULL, NULL);
+	if(record == NULL) {
+		fprintf(stderr, "tar: no such file or directory: %s\n", path);
+		return FALSE;
+	}
+
+	if(record->recordType == kHFSPlusFolderRecord) {
+		HFSPlusCatalogFolder* folder = (HFSPlusCatalogFolder*)record;
+		if(!isRoot) {
+			/* Emit the folder itself so its mode and ownership survive. */
+			ok = tarEntry(output, prefix, folder->permissions.fileMode, folder->permissions.ownerID,
+				folder->permissions.groupID, 0, APPLE_TO_UNIX_TIME(folder->contentModDate), '5', NULL);
+		} else {
+			ok = TRUE;
+		}
+		if(ok) {
+			ok = tarWalkFolder(volume, folder->folderID, prefix, output);
+		}
+	} else if(record->recordType == kHFSPlusFileRecord) {
+		HFSPlusCatalogFile* file = (HFSPlusCatalogFile*)record;
+		if(isRoot) {
+			fprintf(stderr, "tar: empty entry name\n");
+			ok = FALSE;
+		} else if((file->permissions.fileMode & S_IFMT) == S_IFLNK) {
+			char target[1024];
+			ok = tarSymlinkTarget(volume, file, target, sizeof(target));
+			if(ok) {
+				ok = tarEntry(output, prefix, file->permissions.fileMode, file->permissions.ownerID,
+					file->permissions.groupID, 0, APPLE_TO_UNIX_TIME(file->contentModDate), '2', target);
+			}
+		} else {
+			uint64_t size = tarFileSize(volume, file);
+			ok = tarEntry(output, prefix, file->permissions.fileMode, file->permissions.ownerID,
+				file->permissions.groupID, size, APPLE_TO_UNIX_TIME(file->contentModDate), '0', NULL);
+			if(ok) {
+				ok = tarFileContent(volume, file, size, output);
+			}
+		}
+	} else {
+		fprintf(stderr, "tar: not a file or folder\n");
+		ok = FALSE;
+	}
+
+	free(record);
+
+	if(ok && output->write(output, end, sizeof(end)) != sizeof(end)) {
+		ok = FALSE;
+	}
+	if(!ok) {
+		fprintf(stderr, "tar: failed\n");
+	}
+	return ok;
 }

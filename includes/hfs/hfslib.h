@@ -19,9 +19,15 @@ extern "C" {
 	/* Extracts regular files, directories and symlinks from V7/USTAR/GNU tar.
 	 * Validates the entire archive first; unsupported entry types fail validation.
 	 * Paths are limited to 4095 bytes, components to 255, link targets to 1023.
+	 * Applies each entry's mode, ownership and modification time.
 	 * Returns FALSE on failure. Does not close tarFile or roll back prior writes. */
 	int hfs_untar_checked(Volume* volume, AbstractFile* tarFile);
 	void hfs_untar(Volume* volume, AbstractFile* tarFile);
+	/* Writes the volume subtree at path (volume-root-relative entry names)
+	 * as USTAR with GNU long-name extensions: directories, files including
+	 * decmpfs-compressed ones (decoded), symlinks, permissions, ownership
+	 * and modification times. Returns FALSE on failure; does not close output. */
+	int hfs_tar_checked(Volume* volume, const char* path, AbstractFile* output);
 	void hfs_ls(Volume* volume, const char* path);
 	void hfs_setsilence(int s);
 #ifdef __cplusplus

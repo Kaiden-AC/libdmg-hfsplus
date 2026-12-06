@@ -11,4 +11,9 @@
  * diagnostic, without leaking the underlying file handle. */
 io_func* openDiskImage(const char* fileName, const char* key, int readOnly);
 
+/* Uncompressed disk capacity of a UDIF image, in bytes, from the koly
+ * trailer's total sector count. Returns -1 after printing a diagnostic.
+ * Requires -k for FileVault images. */
+int64_t udifUncompressedCapacity(const char* fileName, const char* key);
+
 #endif

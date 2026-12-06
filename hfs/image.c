@@ -1,10 +1,11 @@
-/* Image opening for the hfsplus front end: bare HFS+/HFSX images, UDIF (DMG)
+/* Open a disk image for the hfsplus tool: bare HFS+/HFSX images, UDIF (DMG)
  * images and FileVault-encrypted images, detected by content instead of by
  * file name. This translation unit belongs to the hfsplus executable only,
  * so the hfs library itself keeps working without the dmg code. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 
 #include "common.h"
 #include "abstractfile.h"
@@ -139,4 +140,75 @@ io_func* openDiskImage(const char* fileName, const char* key, int readOnly) {
 	}
 
 	return IOFuncFromAbstractFile(image);
+}
+
+/* Uncompressed disk capacity of a UDIF image: the total sector count from
+ * the koly trailer (fUDIFSectorCount * 512), not the size of the contents
+ * nor of the compressed file. Works for FileVault images via -k. Returns
+ * the capacity in bytes, or -1 after printing a diagnostic. */
+int64_t udifUncompressedCapacity(const char* fileName, const char* key) {
+	FILE* file;
+	AbstractFile* image;
+	uint8_t trailer[sizeof(UDIFResourceFile)];
+	uint64_t sectorCount;
+	off_t length;
+	size_t i;
+
+	file = fopen(fileName, "rb");
+	if(file == NULL) {
+		fprintf(stderr, "error: cannot open image file %s\n", fileName);
+		return -1;
+	}
+
+	image = createAbstractFileFromFile(file);
+	if(image == NULL) {
+		return -1;
+	}
+
+	if(isFileVault(image)) {
+		AbstractFile* decrypted;
+
+		if(key == NULL) {
+			fprintf(stderr, "error: %s is FileVault-encrypted; pass -k <key>\n", fileName);
+			image->close(image);
+			return -1;
+		}
+		decrypted = createAbstractFileFromFileVault(image, key);
+		if(decrypted == NULL) {
+			fprintf(stderr, "error: cannot decrypt %s (wrong key or no crypto support)\n", fileName);
+			image->close(image);
+			return -1;
+		}
+		image = decrypted;
+	} else if(key != NULL) {
+		fprintf(stderr, "error: %s is not FileVault-encrypted\n", fileName);
+		image->close(image);
+		return -1;
+	}
+
+	length = image->getLength(image);
+	if(length < (off_t)sizeof(UDIFResourceFile) ||
+	   !readAt(image, length - (off_t)sizeof(UDIFResourceFile), trailer, sizeof(trailer))) {
+		fprintf(stderr, "error: cannot read the image trailer of %s\n", fileName);
+		image->close(image);
+		return -1;
+	}
+	image->close(image);
+
+	if(trailer[0] != 'k' || trailer[1] != 'o' || trailer[2] != 'l' || trailer[3] != 'y') {
+		fprintf(stderr, "error: %s is not a UDIF image\n", fileName);
+		return -1;
+	}
+
+	sectorCount = 0;
+	for(i = 0; i < 8; i++) {
+		sectorCount = (sectorCount << 8) | trailer[offsetof(UDIFResourceFile, fUDIFSectorCount) + i];
+	}
+
+	if(sectorCount == 0) {
+		fprintf(stderr, "error: %s records no uncompressed capacity\n", fileName);
+		return -1;
+	}
+
+	return (int64_t)(sectorCount * SECTOR_SIZE);
 }

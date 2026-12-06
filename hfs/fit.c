@@ -102,9 +102,15 @@ static int shrink_image(int argc, const char **argv) {
     char *workspace = NULL, *tree = NULL, *manifest = NULL, *checktree = NULL, *checkjson = NULL;
     json_object *a = NULL, *b = NULL;
     int ret = 1, fd;
-    if (argc != 4 || !fit_size(argv[3], &size) || size < 16 * FIT_MIB || size > FIT_LIMIT ||
-        lstat(path, &original) || (!S_ISREG(original.st_mode) || original.st_nlink != 1) ||
-        size >= (uint64_t)original.st_size || hfs_verify_image(path))
+    if (argc == 3) {
+        size = 0; /* minimum capacity: search, do not take an explicit size */
+    } else if (argc != 4 || !fit_size(argv[3], &size) || size < 16 * FIT_MIB || size > FIT_LIMIT) {
+        goto done;
+    }
+    if (lstat(path, &original) || (!S_ISREG(original.st_mode) || original.st_nlink != 1) ||
+        hfs_verify_image(path))
+        goto done;
+    if (argc == 4 && size >= (uint64_t)original.st_size)
         goto done;
     workspace = fit_workspace("hfs-shrink");
     if (!workspace)
@@ -119,7 +125,8 @@ static int shrink_image(int argc, const char **argv) {
     sprintf(manifest, "%s/manifest.json", workspace);
     sprintf(checktree, "%s/verification", workspace);
     sprintf(checkjson, "%s/verification.json", workspace);
-    if (export_manifest(path, NULL, tree, manifest) || load_config(&p, manifest) || size % p.bs)
+    if (export_manifest(path, NULL, tree, manifest) || load_config(&p, manifest) ||
+        (argc == 4 && size % p.bs))
         goto done;
     fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0)
@@ -131,8 +138,33 @@ static int shrink_image(int argc, const char **argv) {
     p.preserve_uuid = 1;
     p.tree = tree;
     p.manifest = manifest;
-    if (fit_probe(size, build_image, &p, &image) || hfs_verify_memory(image.data, image.size) ||
-        export_manifest(NULL, &image, checktree, checkjson))
+    if (argc == 3) {
+        /* Minimum capacity: the formatter's available space is not monotonic
+         * across its 128 and 512 MiB B-tree growth boundaries, so search each
+         * interval ascending with zero reserve and keep the first fit. */
+        uint64_t starts[] = {16 * FIT_MIB, 128 * FIT_MIB, 512 * FIT_MIB};
+        uint64_t ends[] = {127 * FIT_MIB, 511 * FIT_MIB, FIT_LIMIT};
+        int planned = 2;
+        for (unsigned range = 0; range < 3; range++) {
+            planned = fit_plan(build_image, &p, starts[range], ends[range], 0, 0, &image);
+            if (planned != 2)
+                break;
+            fit_release(&image);
+        }
+        if (planned == 2) {
+            fprintf(stderr, "contents cannot fit in a 2 GiB image\n");
+            goto done;
+        }
+        if (planned)
+            goto done;
+        if (image.size >= (uint64_t)original.st_size) {
+            fprintf(stderr, "image is already at or below the minimum rebuild capacity\n");
+            goto done;
+        }
+    } else if (fit_probe(size, build_image, &p, &image)) {
+        goto done;
+    }
+    if (hfs_verify_memory(image.data, image.size) || export_manifest(NULL, &image, checktree, checkjson))
         goto done;
     a = json_object_from_file(manifest);
     b = json_object_from_file(checkjson);

@@ -380,17 +380,21 @@ int writeExtents(RawFile* rawFile) {
 	HFSPlusExtentKey extentKey;
 	HFSPlusExtentDescriptor descriptor[8];
 	HFSPlusForkData* forkData;
+	uint32_t logicalBlock;
+	uint32_t recordStart;
 
 	removeExtents(rawFile);
 
 	forkData = rawFile->forkData;
 	currentExtent = 0;
 	extent = rawFile->extents;
+	logicalBlock = 0;
 
 	memset(forkData->extents, 0, sizeof(HFSPlusExtentRecord));
 	while(extent != NULL && currentExtent < 8) {
 		((HFSPlusExtentDescriptor*)forkData->extents)[currentExtent].startBlock = extent->startBlock;
 		((HFSPlusExtentDescriptor*)forkData->extents)[currentExtent].blockCount = extent->blockCount;
+		logicalBlock += extent->blockCount;
 		extent = extent->next;
 		currentExtent++;
 	}
@@ -400,28 +404,42 @@ int writeExtents(RawFile* rawFile) {
 		extentKey.forkType = forkType(rawFile);
 		extentKey.fileID = rawFile->id;
 
+		/* Overflow records are keyed by the fork-relative logical block
+		 * of the first extent they describe, as TN1150 specifies and as
+		 * readExtents and removeExtents look them up. The old code keyed
+		 * them by the physical disk block, which readers could never
+		 * find again. */
 		currentExtent = 0;
+		recordStart = logicalBlock;
+		memset(descriptor, 0, sizeof(HFSPlusExtentRecord));
 
 		while(extent != NULL) {
-			if(currentExtent == 0) {
-				memset(descriptor, 0, sizeof(HFSPlusExtentRecord));
-			}
-
 			if(currentExtent == 8) {
-				extentKey.startBlock = descriptor[0].startBlock;
+				extentKey.startBlock = recordStart;
+				/* addToBTree stores record content verbatim, so the extent
+				 * descriptors must be in disk byte order when handed over. */
+				flipExtentRecord((HFSPlusExtentRecord*)descriptor);
 				addToBTree(rawFile->volume->extentsTree, (BTKey*)(&extentKey), sizeof(HFSPlusExtentRecord), (unsigned char *)(&(descriptor[0])));
+				flipExtentRecord((HFSPlusExtentRecord*)descriptor);
 				currentExtent = 0;
+				recordStart = logicalBlock;
+				memset(descriptor, 0, sizeof(HFSPlusExtentRecord));
 			}
 
 			descriptor[currentExtent].startBlock = extent->startBlock;
 			descriptor[currentExtent].blockCount = extent->blockCount;
 
+			logicalBlock += extent->blockCount;
 			currentExtent++;
 			extent = extent->next;
 		}
 
-		extentKey.startBlock = descriptor[0].startBlock;
-		addToBTree(rawFile->volume->extentsTree, (BTKey*)(&extentKey), sizeof(HFSPlusExtentRecord), (unsigned char *)(&(descriptor[0])));
+		if(currentExtent > 0) {
+			extentKey.startBlock = recordStart;
+			flipExtentRecord((HFSPlusExtentRecord*)descriptor);
+			addToBTree(rawFile->volume->extentsTree, (BTKey*)(&extentKey), sizeof(HFSPlusExtentRecord), (unsigned char *)(&(descriptor[0])));
+			flipExtentRecord((HFSPlusExtentRecord*)descriptor);
+		}
 	}
 
 	return TRUE;
@@ -453,8 +471,6 @@ int readExtents(RawFile* rawFile) {
 	lastExtent = NULL;
 
 	while(blocksLeft > 0) {
-		extent = (Extent*) malloc(sizeof(Extent));
-
 		if(currentExtent == 8) {
 			if(rawFile->volume->extentsTree == NULL) {
 				hfs_panic("no extents overflow file loaded yet!");
@@ -474,6 +490,12 @@ int readExtents(RawFile* rawFile) {
 				currentExtent = 0;
 				continue;
 			}
+		}
+
+		extent = (Extent*) malloc(sizeof(Extent));
+		if(extent == NULL) {
+			hfs_panic("malloc");
+			return FALSE;
 		}
 
 		extent->startBlock = descriptor[currentExtent].startBlock;

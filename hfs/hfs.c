@@ -182,6 +182,30 @@ int cmd_untar(Volume* volume, int argc, const char *argv[]) {
 	return result ? 0 : 1;
 }
 
+int cmd_tar(Volume* volume, int argc, const char *argv[]) {
+	AbstractFile* output;
+	int result;
+
+	if(argc != 3) {
+		fprintf(stderr, "usage: hfsplus <image-file> tar <vol-path> <archive.tar|->\n");
+		return 1;
+	}
+
+	if(strcmp(argv[2], "-") == 0) {
+		output = createAbstractFileFromFile(stdout);
+	} else {
+		output = createAbstractFileFromFile(fopen(argv[2], "wb"));
+	}
+	if(output == NULL) {
+		fprintf(stderr, "tar: cannot create archive\n");
+		return 1;
+	}
+
+	result = hfs_tar_checked(volume, argv[1], output);
+	output->close(output);
+	return result ? 0 : 1;
+}
+
 void cmd_rm(Volume* volume, int argc, const char *argv[]) {
 	if(argc > 1) {
 		removeFile(argv[1], volume);
@@ -400,6 +424,14 @@ int main(int argc, const char *argv[]) {
 		puts("apple-firmware.hfs-native/1");
 		return 0;
 	}
+	if(argc == 3 && strcmp(argv[2], "capacity") == 0) {
+		int64_t capacity = udifUncompressedCapacity(argv[1], fvKey);
+		if(capacity < 0) {
+			return 1;
+		}
+		printf("%" PRId64 "\n", capacity);
+		return 0;
+	}
 	if(argc >= 3 && (!strcmp(argv[2], "inventory") || !strcmp(argv[2], "extractfiles")))
 		return hfs_manifest_command_key(argc, argv, fvKey);
 	if(argc >= 5 && (strcmp(argv[2], "extractall") == 0 || strcmp(argv[2], "addall") == 0 || strcmp(argv[2], "validateall") == 0)) {
@@ -410,9 +442,11 @@ int main(int argc, const char *argv[]) {
 	}
 
 	if(argc < 3) {
-		printf("usage: %s <image-file> (-k <key>) <create|verify|volname|ls|cat|mv|symlink|mkdir|add|rm|chmod|chown|extract|extractall|rmall|addall|grow|shrink|fit|untar|getattr|debug> <arguments>\n", argv[0]);
+		printf("usage: %s <image-file> (-k <key>) <create|verify|volname|capacity|ls|cat|tar|untar|mv|symlink|mkdir|add|rm|chmod|chown|extract|extractall|rmall|addall|grow|shrink|fit|getattr|debug> <arguments>\n", argv[0]);
 		printf("  (-k <key>): decrypt a FileVault image before opening it\n");
 		printf("  bare HFS+/HFSX and UDIF (DMG) images are detected by content; UDIF images are read-only\n");
+		printf("  capacity: print the UDIF uncompressed disk capacity in bytes (koly trailer)\n");
+		printf("  tar <vol-path> <archive.tar|->: archive a subtree (ustar; \"/\" for the full filesystem)\n");
 		printf("  create <size> [-n ASCII-name] [-s|-i] [-b blocksize]: fresh bare HFS+/HFSX\n");
 		printf("  shrink <size>: rebuild a smaller bare HFS+/HFSX image, 16 MiB..2 GiB\n");
 		printf("  fit TREE --manifest JSON [--size N] [--reserve N] [--maximum N]: plan in memory and write once\n");
@@ -473,6 +507,8 @@ int main(int argc, const char *argv[]) {
 			status = cmd_grow(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "untar") == 0) {
 			status = cmd_untar(volume, argc - 2, argv + 2);
+		} else if(strcmp(argv[2], "tar") == 0) {
+			status = cmd_tar(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "getattr") == 0) {
 			cmd_getattr(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "debug") == 0) {
