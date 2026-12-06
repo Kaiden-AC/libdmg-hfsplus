@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <string.h>
 #include "manifest.h"
+#include "image.h"
 
 static void fail(const char* message);
 
@@ -917,7 +918,7 @@ static void prepare_attributes(Context* c) {
     c->volume->attrTree = openAttributesTree(io);
     if(!c->volume->attrTree) fail("open new attribute tree");
 }
-static int manifest_command(int argc, const char** argv, io_func *memory) {
+static int manifest_command(int argc, const char** argv, io_func *memory, const char *key) {
     int inventory = !strcmp(argv[2], "inventory");
     int metadata_only = inventory && argc == 5 && !strcmp(argv[4], "--metadata-only");
     int exporting = inventory || !strcmp(argv[2], "extractall");
@@ -954,7 +955,7 @@ static int manifest_command(int argc, const char** argv, io_func *memory) {
         close(c.tree); close(c.storage); json_object_put(c.index); json_object_put(c.document); free(storage);
         return 0;
     }
-    io_func* io = memory ? memory : exporting ? openFlatFileRO(argv[1]) : openFlatFile(argv[1]);
+    io_func* io = memory ? memory : openDiskImage(argv[1], key, exporting);
     if(!io || !(c.volume = openVolume(io))) fail("open HFS volume");
     if(exporting) {
         if(c.volume->volumeHeader->startupFile.logicalSize || c.volume->volumeHeader->startupFile.totalBlocks)
@@ -1012,11 +1013,11 @@ static int manifest_command(int argc, const char** argv, io_func *memory) {
     return 0;
 }
 
-static int extractfiles(int argc,const char** argv) {
+static int extractfiles(int argc,const char** argv, const char* key) {
     if(argc!=6 || strcmp(argv[4],"--request")) fail("usage: IMAGE extractfiles TREE --request JSON");
     Context c={0}; int streaming=!strcmp(argv[5],"-"); char* line=NULL; size_t capacity=0;
     c.tree=open(argv[3],O_RDONLY|O_DIRECTORY|O_NOFOLLOW); if(c.tree<0) fail("open extraction tree");
-    io_func* io=openFlatFileRO(argv[1]); if(!io || !(c.volume=openVolume(io))) fail("open extraction volume");
+    io_func* io=openDiskImage(argv[1], key, 1); if(!io || !(c.volume=openVolume(io))) fail("open extraction volume");
     do {
         J* request;
         if(streaming) {
@@ -1053,17 +1054,20 @@ static int extractfiles(int argc,const char** argv) {
 }
 
 int hfs_manifest_command(int argc, const char **argv) {
-    if(argc>=3 && !strcmp(argv[2],"extractfiles")) return extractfiles(argc,argv);
-    return manifest_command(argc,argv,NULL);
+    return hfs_manifest_command_key(argc, argv, NULL);
+}
+int hfs_manifest_command_key(int argc, const char **argv, const char *key) {
+    if(argc>=3 && !strcmp(argv[2],"extractfiles")) return extractfiles(argc,argv,key);
+    return manifest_command(argc,argv,NULL,key);
 }
 int hfs_manifest_import_memory(io_func *io, const char *tree, const char *manifest) {
     if (!io) return 1;
     const char *args[]={"hfsplus",":memory:","addall",tree,"/","--manifest",manifest};
-    return manifest_command(7,args,io);
+    return manifest_command(7,args,io,NULL);
 }
 
 int hfs_manifest_export_memory(io_func *io, const char *tree, const char *manifest) {
     if (!io) return 1;
     const char *args[]={"hfsplus",":memory:","extractall",tree,"--manifest",manifest};
-    return manifest_command(6,args,io);
+    return manifest_command(6,args,io,NULL);
 }

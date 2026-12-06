@@ -84,11 +84,6 @@
 	</natures>
 	<linkedResources>
 		<link>
-			<name>hdutil</name>
-			<type>2</type>
-			<locationURI>root/hdutil</locationURI>
-		</link>
-		<link>
 			<name>hfs</name>
 			<type>2</type>
 			<locationURI>root/hfs</locationURI>

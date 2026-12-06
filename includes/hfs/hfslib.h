@@ -9,7 +9,7 @@ extern "C" {
 	void writeToHFSFile(HFSPlusCatalogFile* file, AbstractFile* input, Volume* volume);
 	void get_hfs(Volume* volume, const char* inFileName, AbstractFile* output);
 	int add_hfs(Volume* volume, AbstractFile* inFile, const char* outFileName);
-	void grow_hfs(Volume* volume, uint64_t newSize);
+	int grow_hfs(Volume* volume, uint64_t newSize);
 	void removeAllInFolder(HFSCatalogNodeID folderID, Volume* volume, const char* parentName);
 	void addAllInFolder(HFSCatalogNodeID folderID, Volume* volume, const char* parentName);
 	void addall_hfs(Volume* volume, const char* dirToMerge, const char* dest);

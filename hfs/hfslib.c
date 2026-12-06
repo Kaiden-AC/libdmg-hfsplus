@@ -181,7 +181,7 @@ int add_hfs(Volume* volume, AbstractFile* inFile, const char* outFileName) {
 	return ret;
 }
 
-void grow_hfs(Volume* volume, uint64_t newSize) {
+int grow_hfs(Volume* volume, uint64_t newSize) {
 	uint32_t newBlocks;
 	uint32_t blocksToGrow;
 	uint64_t newMapSize;
@@ -193,8 +193,8 @@ void grow_hfs(Volume* volume, uint64_t newSize) {
 	newBlocks = newSize / volume->volumeHeader->blockSize;
 
 	if(newBlocks <= volume->volumeHeader->totalBlocks) {
-		printf("Cannot shrink volume\n");
-		return;
+		fprintf(stderr, "grow: cannot shrink volume\n");
+		return FALSE;
 	}
 
 	blocksToGrow = newBlocks - volume->volumeHeader->totalBlocks;
@@ -203,8 +203,8 @@ void grow_hfs(Volume* volume, uint64_t newSize) {
 	if(volume->volumeHeader->allocationFile.logicalSize < newMapSize) {
 		if(volume->volumeHeader->freeBlocks
 		   < ((newMapSize - volume->volumeHeader->allocationFile.logicalSize) / volume->volumeHeader->blockSize)) {
-			printf("Not enough room to allocate new allocation map blocks\n");
-			exit(0);
+			fprintf(stderr, "grow: not enough room to allocate new allocation map blocks\n");
+			return FALSE;
 		}
 
 		allocate((RawFile*) (volume->allocationFile->data), newMapSize);
@@ -230,6 +230,8 @@ void grow_hfs(Volume* volume, uint64_t newSize) {
 	setBlockUsed(volume, volume->volumeHeader->totalBlocks - 1, 1);
 
 	updateVolume(volume);
+
+	return TRUE;
 }
 
 void removeAllInFolder(HFSCatalogNodeID folderID, Volume* volume, const char* parentName) {

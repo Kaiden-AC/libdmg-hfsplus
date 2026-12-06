@@ -13,6 +13,7 @@
 #include "manifest.h"
 #include "format.h"
 #include "verify.h"
+#include "image.h"
 
 int hfs_fit_command(int argc, const char **argv);
 
@@ -300,20 +301,25 @@ void cmd_addall(Volume* volume, int argc, const char *argv[]) {
 	}
 }
 
-void cmd_grow(Volume* volume, int argc, const char *argv[]) {
+int cmd_grow(Volume* volume, int argc, const char *argv[]) {
 	uint64_t newSize;
 
 	if(argc < 2) {
 		printf("Not enough arguments\n");
-		return;
+		return 1;
 	}
 
-	newSize = 0;
-	sscanf(argv[1], "%" PRId64, &newSize);
+	if(!parse_size(argv[1], &newSize)) {
+		fprintf(stderr, "grow: invalid size\n");
+		return 1;
+	}
 
-	grow_hfs(volume, newSize);
+	if(!grow_hfs(volume, newSize)) {
+		return 1;
+	}
 
-	printf("grew volume: %" PRId64 "\n", newSize);
+	printf("grew volume: %" PRIu64 "\n", newSize);
+	return 0;
 }
 
 void cmd_getattr(Volume* volume, int argc, const char *argv[]) {
@@ -361,9 +367,28 @@ void TestByteOrder()
 int main(int argc, const char *argv[]) {
 	io_func* io;
 	Volume* volume;
+	const char* fvKey = NULL;
 	int status = 0;
 
 	TestByteOrder();
+
+	/* Optional FileVault key: hfsplus <image-file> -k <key> <command> ...
+	 * The vector is compacted in place so that every command below still
+	 * sees the image path in argv[1] and its own arguments from argv[2]. */
+	if(argc >= 3 && strcmp(argv[2], "-k") == 0) {
+		int i;
+
+		if(argc < 5) {
+			fprintf(stderr, "usage: %s <image-file> -k <key> <command> <arguments>\n", argv[0]);
+			return 1;
+		}
+		fvKey = argv[3];
+		for(i = 4; i < argc; i++) {
+			argv[i - 2] = argv[i];
+		}
+		argc -= 2;
+	}
+
 	if(argc >= 3 && (!strcmp(argv[2], "fit") || !strcmp(argv[2], "shrink")))
 		return hfs_fit_command(argc,argv);
 	if(argc >= 3 && strcmp(argv[2], "create") == 0)
@@ -376,20 +401,23 @@ int main(int argc, const char *argv[]) {
 		return 0;
 	}
 	if(argc >= 3 && (!strcmp(argv[2], "inventory") || !strcmp(argv[2], "extractfiles")))
-		return hfs_manifest_command(argc, argv);
+		return hfs_manifest_command_key(argc, argv, fvKey);
 	if(argc >= 5 && (strcmp(argv[2], "extractall") == 0 || strcmp(argv[2], "addall") == 0 || strcmp(argv[2], "validateall") == 0)) {
 		int i;
 		for(i = 3; i < argc; i++)
 			if(strcmp(argv[i], "--manifest") == 0)
-				return hfs_manifest_command(argc, argv);
+				return hfs_manifest_command_key(argc, argv, fvKey);
 	}
 
 	if(argc < 3) {
-		printf("usage: %s <image-file> <create|verify|volname|ls|cat|mv|symlink|mkdir|add|rm|chmod|chown|extract|extractall|rmall|addall|grow|shrink|fit|untar|getattr|debug> <arguments>\n", argv[0]);
+		printf("usage: %s <image-file> (-k <key>) <create|verify|volname|ls|cat|mv|symlink|mkdir|add|rm|chmod|chown|extract|extractall|rmall|addall|grow|shrink|fit|untar|getattr|debug> <arguments>\n", argv[0]);
+		printf("  (-k <key>): decrypt a FileVault image before opening it\n");
+		printf("  bare HFS+/HFSX and UDIF (DMG) images are detected by content; UDIF images are read-only\n");
 		printf("  create <size> [-n ASCII-name] [-s|-i] [-b blocksize]: fresh bare HFS+/HFSX\n");
 		printf("  shrink <size>: rebuild a smaller bare HFS+/HFSX image, 16 MiB..2 GiB\n");
 		printf("  fit TREE --manifest JSON [--size N] [--reserve N] [--maximum N]: plan in memory and write once\n");
 		printf("  verify: read-only native structure/allocation/journal checks\n");
+		printf("  grow <size>: extend the volume in place; sizes accept k/m/g/t\n");
 		printf("  volname: print the volume name as UTF-8, read-only\n");
 		printf("  inventory JSON [--metadata-only]: native metadata and optional logical hashes\n");
 		printf("  extractfiles TREE --request JSON|-: extract {files: [{id, path}]} and return hashes\n");
@@ -400,9 +428,8 @@ int main(int argc, const char *argv[]) {
 		fprintf(stderr, "usage: hfsplus <image-file> volname\n");
 		return 1;
 	}
-	io = strcmp(argv[2], "volname") == 0 ? openFlatFileRO(argv[1]) : openFlatFile(argv[1]);
+	io = openDiskImage(argv[1], fvKey, strcmp(argv[2], "volname") == 0);
 	if(io == NULL) {
-		fprintf(stderr, "error: Cannot open image-file.\n");
 		return 1;
 	}
 
@@ -443,7 +470,7 @@ int main(int argc, const char *argv[]) {
 		} else if(strcmp(argv[2], "addall") == 0) {
 			cmd_addall(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "grow") == 0) {
-			cmd_grow(volume, argc - 2, argv + 2);
+			status = cmd_grow(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "untar") == 0) {
 			status = cmd_untar(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "getattr") == 0) {
