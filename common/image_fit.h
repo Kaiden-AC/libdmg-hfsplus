@@ -19,7 +19,35 @@
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 #define FIT_MIB UINT64_C(1048576)
-#define FIT_LIMIT (UINT64_C(2) * 1024 * 1024 * 1024)
+/* Upper bound for planned images. Not a statement about HFS+ (volumes may be
+ * far larger); the planner builds each candidate in anonymous memory, so the
+ * practical ceiling is available RAM, which fit_probe checks and reports. */
+#define FIT_LIMIT (UINT64_C(2) * 1024 * 1024 * 1024 * 1024)
+/* Best-effort available-memory estimate for the planning guard. */
+static uint64_t fit_available_memory(void) {
+    FILE* file;
+    char line[256];
+    uint64_t kilobytes;
+    file = fopen("/proc/meminfo", "r");
+    if(file != NULL) {
+        while(fgets(line, sizeof(line), file) != NULL) {
+            if(sscanf(line, "MemAvailable: %" SCNu64 " kB", &kilobytes) == 1) {
+                fclose(file);
+                return kilobytes * 1024;
+            }
+        }
+        fclose(file);
+    }
+#ifdef _SC_PHYS_PAGES
+    {
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long page = sysconf(_SC_PAGESIZE);
+        if(pages > 0 && page > 0 && (uint64_t)pages < UINT64_MAX / (uint64_t)page)
+            return (uint64_t)pages * (uint64_t)page;
+    }
+#endif
+    return 0;
+}
 typedef struct {
     uint8_t *data;
     uint64_t size;
@@ -130,7 +158,7 @@ static int fit_options_valid(const fit_options *options, uint64_t floor) {
          (options->exact < floor || options->exact > maximum || options->exact % FIT_MIB))) {
         fprintf(stderr,
                 "invalid image sizing bounds: sizes must fit within %" PRIu64
-                " MiB..2 GiB, with whole-MiB --size and room for --reserve\n",
+                " MiB..2 TiB, with whole-MiB --size and room for --reserve\n",
                 floor / FIT_MIB);
         return 0;
     }
@@ -198,8 +226,18 @@ static int fit_probe(uint64_t size, fit_builder build, void *context, fit_image 
     void *data;
     fit_shared *shared;
     if (!size || size > FIT_LIMIT || size > SIZE_MAX) {
-        fprintf(stderr, "image planning exceeds the 2 GiB memory-image limit\n");
+        fprintf(stderr, "image planning exceeds the 2 TiB limit\n");
         return 1;
+    }
+    {
+        uint64_t available = fit_available_memory();
+        if (available && size > available - available / 8) {
+            fprintf(stderr,
+                    "planning holds the candidate image in memory: a %llu MiB image needs"
+                    " roughly that much RAM, but only %llu MiB is available\n",
+                    (unsigned long long)(size / FIT_MIB), (unsigned long long)(available / FIT_MIB));
+            return 1;
+        }
     }
     data = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);

@@ -448,7 +448,7 @@ int main(int argc, const char *argv[]) {
 		printf("  capacity: print the UDIF uncompressed disk capacity in bytes (koly trailer)\n");
 		printf("  tar <vol-path> <archive.tar|->: archive a subtree (ustar; \"/\" for the full filesystem)\n");
 		printf("  create <size> [-n ASCII-name] [-s|-i] [-b blocksize]: fresh bare HFS+/HFSX\n");
-		printf("  shrink <size>: rebuild a smaller bare HFS+/HFSX image, 16 MiB..2 GiB\n");
+		printf("  shrink [size]: rebuild a bare HFS+/HFSX image smaller; no size means the minimum that fits\n");
 		printf("  fit TREE --manifest JSON [--size N] [--reserve N] [--maximum N]: plan in memory and write once\n");
 		printf("  verify: read-only native structure/allocation/journal checks\n");
 		printf("  grow <size>: extend the volume in place; sizes accept k/m/g/t\n");

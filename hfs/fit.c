@@ -139,24 +139,67 @@ static int shrink_image(int argc, const char **argv) {
     p.tree = tree;
     p.manifest = manifest;
     if (argc == 3) {
-        /* Minimum capacity: the formatter's available space is not monotonic
-         * across its 128 and 512 MiB B-tree growth boundaries, so search each
-         * interval ascending with zero reserve and keep the first fit. */
-        uint64_t starts[] = {16 * FIT_MIB, 128 * FIT_MIB, 512 * FIT_MIB};
-        uint64_t ends[] = {127 * FIT_MIB, 511 * FIT_MIB, FIT_LIMIT};
-        int planned = 2;
-        for (unsigned range = 0; range < 3; range++) {
-            planned = fit_plan(build_image, &p, starts[range], ends[range], 0, 0, &image);
-            if (planned != 2)
-                break;
-            fit_release(&image);
+        /* Minimum capacity. Every content byte occupies storage, so the
+         * decoded byte total hints near the answer, but the importer also
+         * recreates decmpfs compression and hardlink sharing, so the true
+         * minimum can lie below that sum. Probe from the hint, then bisect
+         * the range below it. The lower bound comes from the probe's own
+         * used space: the formatter's reservations are constant past
+         * 512 MiB, so there the minimum equals that used space. */
+        uint64_t content = 0;
+        uint64_t hint = 16 * FIT_MIB;
+        int planned;
+        {
+            json_object *doc = json_object_from_file(manifest), *nodes;
+            if (doc && json_object_object_get_ex(doc, "nodes", &nodes) &&
+               json_object_is_type(nodes, json_type_array)) {
+                for (size_t i = 0; i < json_object_array_length(nodes); i++) {
+                    json_object *node = json_object_array_get_idx(nodes, i), *contentJson, *sizeJson;
+                    if (json_object_object_get_ex(node, "content", &contentJson) && contentJson &&
+                       json_object_object_get_ex(contentJson, "size", &sizeJson) && sizeJson)
+                        content += (uint64_t)json_object_get_int64(sizeJson);
+                }
+            }
+            if (doc)
+                json_object_put(doc);
         }
+        if (content) {
+            uint64_t contentHint = (content / FIT_MIB + 1) * FIT_MIB;
+            if (contentHint > hint)
+                hint = contentHint;
+            if (hint > FIT_LIMIT)
+                hint = FIT_LIMIT;
+        }
+        fprintf(stderr, "shrink: planning the minimum capacity from a %llu MiB hint\n",
+                (unsigned long long)(hint / FIT_MIB));
+        planned = fit_plan(build_image, &p, hint, FIT_LIMIT, 0, 0, &image);
         if (planned == 2) {
-            fprintf(stderr, "contents cannot fit in a 2 GiB image\n");
+            fprintf(stderr, "contents cannot fit within the 2 TiB planning limit\n");
             goto done;
         }
         if (planned)
             goto done;
+        /* Something at or above the hint fits; look below it for the true
+         * minimum, which compression or hardlink sharing may reach. */
+        {
+            uint64_t used = image.size - image.free_bytes;
+            uint64_t lo = 16 * FIT_MIB;
+            if (image.size > 512 * FIT_MIB)
+                lo = (used / FIT_MIB) * FIT_MIB;
+            if (lo + FIT_MIB <= image.size) {
+                fit_image lower = {0};
+                int below = fit_plan(build_image, &p, lo, image.size - FIT_MIB, 0, 0, &lower);
+                if (below == 0) {
+                    fit_release(&image);
+                    image = lower;
+                } else if (below != 2) {
+                    if (lower.data)
+                        fit_release(&lower);
+                    goto done;
+                }
+                /* below == 2: nothing smaller fits; image.size is the minimum */
+            }
+        }
         if (image.size >= (uint64_t)original.st_size) {
             fprintf(stderr, "image is already at or below the minimum rebuild capacity\n");
             goto done;
@@ -196,7 +239,7 @@ done:
     free(checkjson);
     if (ret)
         fprintf(stderr, "shrink failed; source image was not replaced (requires a supported bare HFS+/HFSX "
-                        "image, 16 MiB..2 GiB)\n");
+                        "image, 16 MiB..2 TiB; planning needs roughly the image size in memory)\n");
     return ret;
 }
 static int fit_usage(void) {

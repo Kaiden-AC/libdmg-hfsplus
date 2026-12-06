@@ -95,6 +95,9 @@ case-insensitive HFS+ with 4096-byte blocks. Use `-s` for case-sensitive HFSX
 or `-i` for HFS+. Volume names accept printable ASCII except slash and colon.
 `verify` checks geometry, B-trees, catalog counts, fork allocation and clean
 internal journals. It opens the image read-only and does not repair it.
+Planned images (`fit`, `shrink`) are built in memory first, so they need
+roughly the image size in available RAM and are refused with a clear error
+otherwise; the planning ceiling is 2 TiB, well past any firmware volume.
 
 The legacy extraction commands decode decmpfs-compressed files natively,
 with the same type coverage as the checked manifest CLI: raw inline (type 1),
