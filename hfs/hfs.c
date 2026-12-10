@@ -2,9 +2,11 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
 #include <hfs/hfsplus.h>
 #include <dirent.h>
+#include <zlib.h>
 
 #include <hfs/hfslib.h>
 #include "abstractfile.h"
@@ -165,6 +167,129 @@ void cmd_add(Volume* volume, int argc, const char *argv[]) {
 	add_hfs(volume, inFile, argv[2]);
 }
 
+/* Read-only gzip-backed AbstractFile so untar accepts .tar.gz/.tgz
+ * transparently. The checked tar reader reads mostly sequentially, so
+ * gzseek suffices: one counting pass for the decompressed length,
+ * then forward seeks. */
+static size_t gzFileReadWrapper(AbstractFile* file, void* data, size_t len) {
+	gzFile gz = (gzFile)file->data;
+	size_t done = 0;
+
+	while(done < len) {
+		unsigned int want = (len - done > 0x40000000) ? 0x40000000 : (unsigned int)(len - done);
+		int got = gzread(gz, (char*)data + done, want);
+		if(got <= 0) {
+			break;
+		}
+		done += (size_t)got;
+	}
+	return done;
+}
+
+static size_t gzFileWriteWrapper(AbstractFile* file, const void* data, size_t len) {
+	(void)file; (void)data; (void)len;
+	return 0;
+}
+
+static int gzFileSeekWrapper(AbstractFile* file, off_t offset) {
+	return gzseek((gzFile)file->data, offset, SEEK_SET) < 0 ? -1 : 0;
+}
+
+static off_t gzFileTellWrapper(AbstractFile* file) {
+	return gztell((gzFile)file->data);
+}
+
+static off_t gzFileGetLengthWrapper(AbstractFile* file) {
+	/* gzseek(SEEK_END) is not portable across zlib builds (observed
+	 * returning -1), so count through the stream instead. The checked
+	 * reader only ever needs the total decompressed size once. */
+	gzFile gz = (gzFile)file->data;
+	unsigned char sink[65536];
+	off_t pos = gzseek(gz, 0, SEEK_CUR);
+	off_t total = 0;
+	int got;
+
+	if(pos < 0 || gzseek(gz, 0, SEEK_SET) < 0) {
+		return -1;
+	}
+	while((got = gzread(gz, sink, sizeof(sink))) > 0) {
+		total += got;
+	}
+	if(got < 0 || gzseek(gz, pos, SEEK_SET) < 0) {
+		return -1;
+	}
+	return total;
+}
+
+static void gzFileCloseWrapper(AbstractFile* file) {
+	gzclose((gzFile)file->data);
+	free(file);
+}
+
+static AbstractFile* createAbstractFileFromGzFile(gzFile gz) {
+	AbstractFile* toReturn = (AbstractFile*)malloc(sizeof(AbstractFile));
+
+	if(toReturn == NULL) {
+		return NULL;
+	}
+	toReturn->data = gz;
+	toReturn->read = &gzFileReadWrapper;
+	toReturn->write = &gzFileWriteWrapper;
+	toReturn->seek = &gzFileSeekWrapper;
+	toReturn->tell = &gzFileTellWrapper;
+	toReturn->getLength = &gzFileGetLengthWrapper;
+	toReturn->close = &gzFileCloseWrapper;
+	toReturn->type = AbstractFileTypeFile;
+	return toReturn;
+}
+
+/* Open an untar input by content, not by name: gzip streams are wrapped
+ * for transparent decompression, plain tars as before. bzip2/xz inputs
+ * get a clear refusal (only zlib is linked). The returned file is owned
+ * by the caller; diagnostics are printed here on failure. */
+static AbstractFile* openArchiveFile(const char* path) {
+	unsigned char magic[6];
+	size_t got;
+	FILE* probe = fopen(path, "rb");
+
+	if(probe == NULL) {
+		fprintf(stderr, "untar: cannot open %s: %s\n", path, strerror(errno));
+		return NULL;
+	}
+
+	got = fread(magic, 1, sizeof(magic), probe);
+	fclose(probe);
+
+	/* gzip: 1f 8b */
+	if(got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+		gzFile gz = gzopen(path, "rb");
+		if(gz == NULL) {
+			fprintf(stderr, "untar: cannot open %s: %s\n", path, strerror(errno));
+			return NULL;
+		}
+		return createAbstractFileFromGzFile(gz);
+	}
+
+	/* bzip2: "BZh" + level digit */
+	if(got >= 3 && magic[0] == 'B' && magic[1] == 'Z' && magic[2] == 'h') {
+		fprintf(stderr, "untar: %s is bzip2-compressed; decompress it first "
+			"(only gzip tarballs are read directly)\n", path);
+		return NULL;
+	}
+
+	/* xz: fd 37 7a 58 5a 00 */
+	{
+		static const unsigned char xzMagic[6] = {0xfd, '7', 'z', 'X', 'Z', 0x00};
+		if(got >= 6 && memcmp(magic, xzMagic, 6) == 0) {
+			fprintf(stderr, "untar: %s is xz-compressed; decompress it first "
+				"(only gzip tarballs are read directly)\n", path);
+			return NULL;
+		}
+	}
+
+	return createAbstractFileFromFile(fopen(path, "rb"));
+}
+
 int cmd_untar(Volume* volume, int argc, const char *argv[]) {
 	AbstractFile* input;
 	int result;
@@ -172,9 +297,8 @@ int cmd_untar(Volume* volume, int argc, const char *argv[]) {
 		fprintf(stderr, "untar: missing archive path\n");
 		return 1;
 	}
-	input = createAbstractFileFromFile(fopen(argv[1], "rb"));
+	input = openArchiveFile(argv[1]);
 	if(!input) {
-		fprintf(stderr, "untar: cannot open archive\n");
 		return 1;
 	}
 	result = hfs_untar_checked(volume, input);
