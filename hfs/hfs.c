@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <unistd.h>
 #include <hfs/hfsplus.h>
@@ -167,10 +168,10 @@ void cmd_add(Volume* volume, int argc, const char *argv[]) {
 	add_hfs(volume, inFile, argv[2]);
 }
 
-/* Read-only gzip-backed AbstractFile so untar accepts .tar.gz/.tgz
- * transparently. The checked tar reader reads mostly sequentially, so
- * gzseek suffices: one counting pass for the decompressed length,
- * then forward seeks. */
+/* Gzip-backed AbstractFile shared by untar (reading) and tar (writing).
+ * The checked tar reader reads mostly sequentially, so gzseek suffices:
+ * one counting pass for the decompressed length, then forward seeks.
+ * The writer side only writes. */
 static size_t gzFileReadWrapper(AbstractFile* file, void* data, size_t len) {
 	gzFile gz = (gzFile)file->data;
 	size_t done = 0;
@@ -187,8 +188,18 @@ static size_t gzFileReadWrapper(AbstractFile* file, void* data, size_t len) {
 }
 
 static size_t gzFileWriteWrapper(AbstractFile* file, const void* data, size_t len) {
-	(void)file; (void)data; (void)len;
-	return 0;
+	gzFile gz = (gzFile)file->data;
+	size_t done = 0;
+
+	while(done < len) {
+		unsigned int want = (len - done > 0x40000000) ? 0x40000000 : (unsigned int)(len - done);
+		int put = gzwrite(gz, (const char*)data + done, want);
+		if(put <= 0) {
+			break;
+		}
+		done += (size_t)put;
+	}
+	return done;
 }
 
 static int gzFileSeekWrapper(AbstractFile* file, off_t offset) {
@@ -306,22 +317,44 @@ int cmd_untar(Volume* volume, int argc, const char *argv[]) {
 	return result ? 0 : 1;
 }
 
+/* Writing cannot sniff intent the way reading can, so gzip output is
+ * selected by name: an output ending in .gz or .tgz (any case) is
+ * written compressed. Stdout ("-") always stays plain; pipe it
+ * through gzip(1) if a compressed stream is wanted there. */
+static int hasGzipSuffix(const char* name) {
+	size_t len = strlen(name);
+
+	if(len >= 4 && strcasecmp(name + len - 4, ".tgz") == 0) {
+		return TRUE;
+	}
+	if(len >= 3 && strcasecmp(name + len - 3, ".gz") == 0) {
+		return TRUE;
+	}
+	return FALSE;
+}
+
 int cmd_tar(Volume* volume, int argc, const char *argv[]) {
 	AbstractFile* output;
 	int result;
 
 	if(argc != 3) {
-		fprintf(stderr, "usage: hfsplus <image-file> tar <vol-path> <archive.tar|->\n");
+		fprintf(stderr, "usage: hfsplus <image-file> tar <vol-path> <archive.tar[.gz]|->\n");
 		return 1;
 	}
 
 	if(strcmp(argv[2], "-") == 0) {
 		output = createAbstractFileFromFile(stdout);
+	} else if(hasGzipSuffix(argv[2])) {
+		gzFile gz = gzopen(argv[2], "wb");
+		output = gz ? createAbstractFileFromGzFile(gz) : NULL;
+		if(gz && output == NULL) {
+			gzclose(gz);
+		}
 	} else {
 		output = createAbstractFileFromFile(fopen(argv[2], "wb"));
 	}
 	if(output == NULL) {
-		fprintf(stderr, "tar: cannot create archive\n");
+		fprintf(stderr, "tar: cannot create archive %s: %s\n", argv[2], strerror(errno));
 		return 1;
 	}
 
@@ -570,7 +603,7 @@ int main(int argc, const char *argv[]) {
 		printf("  (-k <key>): decrypt a FileVault image before opening it\n");
 		printf("  bare HFS+/HFSX and UDIF (DMG) images are detected by content; UDIF images are read-only\n");
 		printf("  capacity: print the UDIF uncompressed disk capacity in bytes (koly trailer)\n");
-		printf("  tar <vol-path> <archive.tar|->: archive a subtree (ustar; \"/\" for the full filesystem)\n");
+		printf("  tar <vol-path> <archive.tar[.gz]|->: archive a subtree (ustar; \"/\" for the full filesystem; .gz suffix writes gzip)\n");
 		printf("  create <size> [-n ASCII-name] [-s|-i] [-b blocksize]: fresh bare HFS+/HFSX\n");
 		printf("  shrink [size]: rebuild a bare HFS+/HFSX image smaller; no size means the minimum that fits\n");
 		printf("  fit TREE --manifest JSON [--size N] [--reserve N] [--maximum N]: plan in memory and write once\n");
