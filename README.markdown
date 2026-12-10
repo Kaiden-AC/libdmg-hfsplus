@@ -68,7 +68,7 @@ Create a fresh bare HFS+ or HFSX filesystem, check it, and convert it to a DMG:
     dmg dmg root.raw root.dmg
 
 `create` refuses existing paths and creates a sparse, unjournaled image. Sizes
-accept k/m/g/t suffixes, must be at least 16 MiB and must be block aligned.
+accept k/m/g/t suffixes and must be block aligned.
 Block sizes are powers of two from 512 through 1048576 bytes. The default is
 case-insensitive HFS+ with 4096-byte blocks. Use `-s` for case-sensitive HFSX
 or `-i` for HFS+. Volume names accept printable ASCII except slash and colon.

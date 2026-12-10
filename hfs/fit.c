@@ -1,4 +1,4 @@
-/* Plan with the real allocator in memory; publish one verified bare image. */
+/* Plan with the real allocator in sparse files; publish one verified bare image. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -67,9 +67,11 @@ static int export_manifest(const char *image, fit_image *memory, const char *tre
     int status;
     pid_t child;
     const char *args[] = {"hfsplus", image, "extractall", tree, "--manifest", json};
+    pid_t parent = getpid();
     fflush(NULL);
     child = fork();
     if (child == 0) {
+        fit_follow_parent(parent);
         int ret = memory ? hfs_manifest_export_memory(fit_io(memory->data, memory->size), tree, json)
                          : hfs_manifest_command(6, args);
         fflush(NULL);
@@ -102,12 +104,9 @@ static int shrink_image(int argc, const char **argv) {
     char *workspace = NULL, *tree = NULL, *manifest = NULL, *checktree = NULL, *checkjson = NULL;
     json_object *a = NULL, *b = NULL;
     int ret = 1, fd;
-    if (argc != 4 || !fit_size(argv[3], &size) || size < 16 * FIT_MIB || size > FIT_LIMIT ||
+    if (argc != 4 || !fit_size(argv[3], &size) || fit_supervise(path, "hfs-shrink", &workspace) ||
         lstat(path, &original) || (!S_ISREG(original.st_mode) || original.st_nlink != 1) ||
         size >= (uint64_t)original.st_size || hfs_verify_image(path))
-        goto done;
-    workspace = fit_workspace("hfs-shrink");
-    if (!workspace)
         goto done;
     tree = malloc(strlen(workspace) + 24);
     manifest = malloc(strlen(workspace) + 32);
@@ -119,7 +118,8 @@ static int shrink_image(int argc, const char **argv) {
     sprintf(manifest, "%s/manifest.json", workspace);
     sprintf(checktree, "%s/verification", workspace);
     sprintf(checkjson, "%s/verification.json", workspace);
-    if (export_manifest(path, NULL, tree, manifest) || load_config(&p, manifest) || size % p.bs)
+    if (export_manifest(path, NULL, tree, manifest) || load_config(&p, manifest) || size % p.bs ||
+        size < hfs_minimum_size(p.bs))
         goto done;
     fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0)
@@ -153,18 +153,13 @@ done:
         json_object_put(a);
     if (b)
         json_object_put(b);
-    if (workspace) {
-        if (fit_remove_tree(workspace))
-            fprintf(stderr, "cannot remove shrink workspace %s\n", workspace);
-        free(workspace);
-    }
     free(tree);
     free(manifest);
     free(checktree);
     free(checkjson);
     if (ret)
         fprintf(stderr, "shrink failed; source image was not replaced (requires a supported bare HFS+/HFSX "
-                        "image, 16 MiB..2 GiB)\n");
+                        "image)\n");
     return ret;
 }
 static int fit_usage(void) {
@@ -174,7 +169,7 @@ static int fit_usage(void) {
 int hfs_fit_command(int argc, const char **argv) {
     plan_context p = {0};
     fit_image image = {0};
-    fit_options options = {2 * FIT_MIB, 0, FIT_LIMIT, 0};
+    fit_options options = {2 * FIT_MIB, 0, FIT_UNLIMITED, 0};
     int i, ret = 1;
     if (argc >= 3 && !strcmp(argv[2], "shrink"))
         return shrink_image(argc, argv);
@@ -198,17 +193,20 @@ int hfs_fit_command(int argc, const char **argv) {
     }
     if (!p.manifest)
         return fit_usage();
-    if (!fit_options_valid(&options, 16 * FIT_MIB) || load_config(&p, p.manifest))
+    if (load_config(&p, p.manifest))
+        return 1;
+    uint64_t floor = hfs_minimum_size(p.bs);
+    if (!fit_options_valid(&options, floor) || fit_supervise(argv[1], NULL, NULL))
         return 1;
     uint64_t reserve = options.reserve, exact = options.exact, maximum = options.maximum;
     /* The formatter increases its reserved B-trees at 128 and 512 MiB.
      * Search each interval separately; available space is not monotonic
      * across those boundaries. */
     int planned = 1;
-    uint64_t starts[] = {16 * FIT_MIB, 128 * FIT_MIB, 512 * FIT_MIB};
-    uint64_t ends[] = {127 * FIT_MIB, 511 * FIT_MIB, FIT_LIMIT};
+    uint64_t starts[] = {floor, 128 * FIT_MIB, 512 * FIT_MIB};
+    uint64_t ends[] = {127 * FIT_MIB, 511 * FIT_MIB, FIT_UNLIMITED};
     if (exact)
-        planned = fit_plan(build_image, &p, 16 * FIT_MIB, maximum, exact, reserve, &image);
+        planned = fit_plan(build_image, &p, floor, maximum, exact, reserve, &image);
     else
         for (unsigned range = 0; range < 3 && starts[range] <= maximum; range++) {
             uint64_t end = maximum < ends[range] ? maximum : ends[range];

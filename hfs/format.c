@@ -168,11 +168,12 @@ static int root_catalog(format_output *output, uint64_t at, uint16_t node_size, 
     free(node);
     return ok;
 }
-static int create(const char *output, uint64_t size, uint32_t bs, const char *name, int sensitive,
-                  io_func *memory) {
-    uint64_t total = size / bs, bitmap_bytes = (total + 7) / 8;
-    uint32_t front = (1536 + bs - 1) / bs, back = (1024 + bs - 1) / bs;
-    uint32_t bitmap_blocks = (uint32_t)((bitmap_bytes + bs - 1) / bs);
+typedef struct {
+    uint64_t total, bitmap_bytes;
+    uint32_t back, bitmap_blocks, ext_blocks, cat_blocks, attr_blocks;
+    uint32_t bitmap_start, ext_start, cat_start, attr_start, used;
+} format_layout;
+static int plan_layout(uint64_t size, uint32_t bs, format_layout *l) {
     /* Full firmware roots need large contiguous system B-trees. Restore
      * ramdisks have only hundreds of records and cannot afford those minima. */
     int ramdisk = size < UINT64_C(128) * 1024 * 1024;
@@ -182,12 +183,39 @@ static int create(const char *output, uint64_t size, uint32_t bs, const char *na
         size < UINT64_C(512) * 1024 * 1024 ? 2U * 1024 * 1024 : 24U * 1024 * 1024;
     uint32_t attr_bytes = ramdisk ? 128U * 1024 :
         size < UINT64_C(512) * 1024 * 1024 ? 1U * 1024 * 1024 : 16U * 1024 * 1024;
-    uint32_t ext_blocks = (ext_bytes + bs - 1) / bs;
-    uint32_t cat_blocks = (cat_bytes + bs - 1) / bs;
-    uint32_t attr_blocks = (attr_bytes + bs - 1) / bs;
-    uint32_t bitmap_start = front, ext_start = bitmap_start + bitmap_blocks,
-             cat_start = ext_start + ext_blocks;
-    uint32_t attr_start = cat_start + cat_blocks, used = attr_start + attr_blocks;
+    l->total = size / bs;
+    l->bitmap_bytes = (l->total + 7) / 8;
+    l->back = (1024 + bs - 1) / bs;
+    l->bitmap_blocks = (uint32_t)((l->bitmap_bytes + bs - 1) / bs);
+    l->ext_blocks = (ext_bytes + bs - 1) / bs;
+    l->cat_blocks = (cat_bytes + bs - 1) / bs;
+    l->attr_blocks = (attr_bytes + bs - 1) / bs;
+    l->bitmap_start = (1536 + bs - 1) / bs;
+    l->ext_start = l->bitmap_start + l->bitmap_blocks;
+    l->cat_start = l->ext_start + l->ext_blocks;
+    l->attr_start = l->cat_start + l->cat_blocks;
+    l->used = l->attr_start + l->attr_blocks;
+    return l->total <= UINT32_MAX && l->total > l->used + l->back;
+}
+/* Smallest power-of-two volume the formatter accepts for this block size */
+uint64_t hfs_minimum_size(uint32_t bs) {
+    format_layout l;
+    uint64_t blocks = 1, size = bs;
+    while (!plan_layout(blocks * bs, bs, &l))
+        blocks++;
+    while (size < blocks * bs)
+        size <<= 1;
+    return size;
+}
+static int create(const char *output, uint64_t size, uint32_t bs, const char *name, int sensitive,
+                  io_func *memory) {
+    format_layout l;
+    int planned = plan_layout(size, bs, &l);
+    uint64_t total = l.total, bitmap_bytes = l.bitmap_bytes;
+    uint32_t back = l.back, bitmap_blocks = l.bitmap_blocks, ext_blocks = l.ext_blocks,
+             cat_blocks = l.cat_blocks, attr_blocks = l.attr_blocks;
+    uint32_t bitmap_start = l.bitmap_start, ext_start = l.ext_start, cat_start = l.cat_start,
+             attr_start = l.attr_start, used = l.used;
     uint32_t date = (uint32_t)((uint64_t)time(NULL) + UINT64_C(2082844800));
     unsigned char header[512] = {0};
     unsigned char *bitmap = NULL;
@@ -195,7 +223,7 @@ static int create(const char *output, uint64_t size, uint32_t bs, const char *na
     int fd = -1, ok = 0, saved_errno;
     format_output writer = {-1, memory};
     uint64_t i;
-    if (total > UINT32_MAX || total <= used + back || bitmap_bytes > SIZE_MAX)
+    if (!planned || bitmap_bytes > SIZE_MAX)
         return 0;
     bitmap = calloc(1, (size_t)bitmap_blocks * bs);
     temporary = output ? malloc(strlen(output) + 16) : NULL;
@@ -295,7 +323,7 @@ int hfs_format_command(int argc, const char *argv[]) {
     for (i = 0; name[i]; i++)
         if ((unsigned char)name[i] < 32 || (unsigned char)name[i] > 126 || name[i] == '/' || name[i] == ':')
             goto usage;
-    if (bs < 512 || bs > 1048576 || (bs & (bs - 1)) || size < 16 * 1024 * 1024 || size % bs ||
+    if (bs < 512 || bs > 1048576 || (bs & (bs - 1)) || size < hfs_minimum_size(bs) || size % bs ||
         size / bs > UINT32_MAX)
         goto usage;
     if (!lstat(argv[1], &st)) {
@@ -314,7 +342,7 @@ int hfs_format_command(int argc, const char *argv[]) {
 usage:
     fprintf(stderr,
             "usage: hfsplus <new.raw> create <size> [-n ASCII-name] [-s|-i] [-b blocksize]\n"
-            "  sizes accept k/m/g/t; minimum 16 MiB, aligned to a 512..1048576-byte power-of-two block size\n"
+            "  sizes accept k/m/g/t, aligned to a 512..1048576-byte power-of-two block size\n"
             "  default: HFS+ case-insensitive, 4096-byte blocks; -s creates case-sensitive HFSX\n"
             "  creates a bare sparse, unjournaled filesystem; output must not exist\n");
     return 1;
@@ -322,7 +350,7 @@ usage:
 
 int hfs_format_memory(io_func *io, uint64_t size, uint32_t bs, const char *name, int sensitive) {
     if (!io || !name || !*name || strlen(name) > 255 || bs < 512 || bs > 1048576 || (bs & (bs - 1)) ||
-        size < 16 * 1024 * 1024 || size % bs)
+        size < hfs_minimum_size(bs) || size % bs)
         return 1;
     return !create(NULL, size, bs, name, sensitive, io);
 }

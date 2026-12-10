@@ -387,7 +387,7 @@ int main(int argc, const char *argv[]) {
 	if(argc < 3) {
 		printf("usage: %s <image-file> <create|verify|volname|ls|cat|mv|symlink|mkdir|add|rm|chmod|chown|extract|extractall|rmall|addall|grow|shrink|fit|untar|getattr|debug> <arguments>\n", argv[0]);
 		printf("  create <size> [-n ASCII-name] [-s|-i] [-b blocksize]: fresh bare HFS+/HFSX\n");
-		printf("  shrink <size>: rebuild a smaller bare HFS+/HFSX image, 16 MiB..2 GiB\n");
+		printf("  shrink <size>: rebuild a smaller bare HFS+/HFSX image\n");
 		printf("  fit TREE --manifest JSON [--size N] [--reserve N] [--maximum N]: plan in memory and write once\n");
 		printf("  verify: read-only native structure/allocation/journal checks\n");
 		printf("  volname: print the volume name as UTF-8, read-only\n");
