@@ -770,6 +770,42 @@ static int tarParents(char* path, Volume* volume) {
 	return TRUE;
 }
 
+/* Validation-pass mirror of tarParents: every existing path component on
+ * the way to an entry must be a folder, or the apply pass would fail after
+ * earlier entries have already been written. */
+static int tarCheckParents(const char* path, Volume* volume) {
+	char* copy = strdup(path);
+	char* p;
+	int ok = TRUE;
+
+	if(copy == NULL) {
+		return FALSE;
+	}
+
+	for(p = copy; *p; p++) {
+		HFSPlusCatalogRecord* record;
+		if(*p != '/') {
+			continue;
+		}
+		*p = '\0';
+		if(copy[0] != '\0') {
+			record = getRecordFromPath3(copy, volume, NULL, NULL, FALSE, FALSE, kHFSRootFolderID);
+			if(record != NULL) {
+				if(record->recordType != kHFSPlusFolderRecord) {
+					free(record);
+					ok = FALSE;
+					break;
+				}
+				free(record);
+			}
+		}
+		*p = '/';
+	}
+
+	free(copy);
+	return ok;
+}
+
 /* Unlike add_hfs, keep write/allocation errors in the checked tar API. */
 static int tarWrite(Volume* volume, const char* name, FILE* data, const char* target, off_t size) {
 	HFSPlusCatalogFile* record;
@@ -867,6 +903,7 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 	off_t length = tarFile->getLength(tarFile);
 	uint64_t offset = 0;
 	uint64_t needed = 0;
+	uint64_t credit = 0;
 	uint32_t blockSize;
 	char longName[TAR_PATH_SIZE] = {0};
 	char longLink[1024] = {0};
@@ -894,12 +931,14 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 				for(i = 0; i < count; i++) if(buffer[i]) return FALSE;
 				pos += count;
 			}
-			if(!extract && needed > volume->volumeHeader->freeBlocks) {
+			if(!extract && needed > credit &&
+			   needed - credit > volume->volumeHeader->freeBlocks) {
 				/* Refuse before the first write instead of failing with a
-				 * half-applied volume. Catalog and B-tree growth for the
+				 * half-applied volume. Catalog and B-tree growth for new
 				 * entries is not counted; keep some headroom. */
-				fprintf(stderr, "untar: archive needs %" PRIu64 " blocks; volume has %u free\n",
-					needed, volume->volumeHeader->freeBlocks);
+				fprintf(stderr, "untar: archive needs %" PRIu64 " blocks; volume has %u free"
+					" (grow the volume first if the contents do not replace existing files)\n",
+					needed - credit, volume->volumeHeader->freeBlocks);
 				return FALSE;
 			}
 			return TRUE;
@@ -948,10 +987,35 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 		haveName = haveLink = FALSE;
 		if(!name[0] || !tarPath(name) || (!name[0] && type != '5') ||
 		   (type == '2' && !target[0])) return FALSE;
-		if(!extract && blockSize != 0) {
-			/* Total content footprint, so capacity is refused up front. */
-			uint64_t footprint = (type == '2') ? strlen(target) : ((type == '0') ? size : 0);
-			needed += (footprint + blockSize - 1) / blockSize;
+		if(!extract) {
+			/* Pre-flight exactly what the apply pass would do: parent
+			 * folders must be folders or creatable, an existing leaf must
+			 * have a compatible type, and a replaced file frees its
+			 * blocks. Without the credit, overwriting tars were falsely
+			 * refused on nearly-full volumes. */
+			HFSPlusCatalogRecord* existing;
+			if(!tarCheckParents(name, volume)) {
+				fprintf(stderr, "untar: a parent of %s exists and is not a folder\n", name);
+				return FALSE;
+			}
+			existing = getRecordFromPath3(name, volume, NULL, NULL, FALSE, FALSE, kHFSRootFolderID);
+			if(existing != NULL) {
+				int compatible = (existing->recordType == kHFSPlusFolderRecord) == (type == '5');
+				if(!compatible) {
+					fprintf(stderr, "untar: %s exists with a different type\n", name);
+					free(existing);
+					return FALSE;
+				}
+				if(existing->recordType == kHFSPlusFileRecord && (type == '0' || type == '2')) {
+					HFSPlusCatalogFile* file = (HFSPlusCatalogFile*)existing;
+					credit += (uint64_t)file->dataFork.totalBlocks + file->resourceFork.totalBlocks;
+				}
+				free(existing);
+			}
+			if(blockSize != 0) {
+				uint64_t footprint = (type == '2') ? strlen(target) : ((type == '0') ? size : 0);
+				needed += (footprint + blockSize - 1) / blockSize;
+			}
 		}
 		if(extract && type == '0') {
 			staging = tmpfile();
