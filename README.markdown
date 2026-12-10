@@ -89,15 +89,16 @@ plain and encrypted UDIF images. The structure-focused commands
 (`create`, `verify`, `fit`, `shrink`) only apply to bare volumes.
 
 `create` refuses existing paths and creates a sparse, unjournaled image. Sizes
-accept k/m/g/t suffixes, must be at least 16 MiB and must be block aligned.
+accept k/m/g/t suffixes and must be block aligned.
 Block sizes are powers of two from 512 through 1048576 bytes. The default is
 case-insensitive HFS+ with 4096-byte blocks. Use `-s` for case-sensitive HFSX
 or `-i` for HFS+. Volume names accept printable ASCII except slash and colon.
 `verify` checks geometry, B-trees, catalog counts, fork allocation and clean
 internal journals. It opens the image read-only and does not repair it.
-Planned images (`fit`, `shrink`) are built in memory first, so they need
-roughly the image size in available RAM and are refused with a clear error
-otherwise; the planning ceiling is 2 TiB, well past any firmware volume.
+Planned images (`fit`, `shrink`) are built in sparse files in the target's
+directory first — no memory-image limit, only disk space — and published
+atomically once verified; the minimum volume size comes from the
+formatter itself rather than a fixed floor.
 
 The legacy extraction commands decode decmpfs-compressed files natively,
 with the same type coverage as the checked manifest CLI: raw inline (type 1),
