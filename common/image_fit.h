@@ -250,8 +250,11 @@ static int fit_supervise(const char *target, const char *prefix, char **workspac
         }
     sigprocmask(SIG_BLOCK, &block, NULL);
     unlink(fit_partial);
-    if (workspace && fit_remove_tree(*workspace))
-        fprintf(stderr, "cannot remove workspace %s\n", *workspace);
+    if (workspace) {
+        if (fit_remove_tree(*workspace))
+            fprintf(stderr, "cannot remove workspace %s\n", *workspace);
+        free(*workspace);
+    }
     fflush(NULL);
     sig = status != -1 && WIFSIGNALED(status) ? WTERMSIG(status) : fit_signal;
     for (i = 0; i < 4 && sig != signals[i]; i++)

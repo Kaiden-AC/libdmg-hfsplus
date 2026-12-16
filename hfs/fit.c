@@ -97,7 +97,9 @@ static void normalize_journal(json_object *doc) {
 }
 static int shrink_image(int argc, const char **argv) {
     const char *path = argv[1];
-    uint64_t size;
+    uint64_t size = 0;
+    uint64_t buffer = 0;
+    int minimumMode = FALSE;
     struct stat original;
     fit_image image = {0};
     plan_context p = {0};
@@ -107,14 +109,21 @@ static int shrink_image(int argc, const char **argv) {
     if (fit_supervise(path, "hfs-shrink", &workspace))
         goto done;
     if (argc == 3) {
-        size = 0; /* minimum capacity: search, do not take an explicit size */
+        minimumMode = TRUE; /* minimum capacity: search, do not take an explicit size */
+    } else if (argc == 4 && argv[3][0] == '+') {
+        /* Minimum capacity with at least this much left free, e.g. +30m. */
+        if (!fit_size(argv[3] + 1, &buffer)) {
+            fprintf(stderr, "shrink: invalid buffer size '%s' (expected e.g. +30m)\n", argv[3]);
+            goto done;
+        }
+        minimumMode = TRUE;
     } else if (argc != 4 || !fit_size(argv[3], &size)) {
         goto done;
     }
     if (lstat(path, &original) || (!S_ISREG(original.st_mode) || original.st_nlink != 1) ||
         hfs_verify_image(path))
         goto done;
-    if (argc == 4 && size >= (uint64_t)original.st_size)
+    if (!minimumMode && size >= (uint64_t)original.st_size)
         goto done;
     tree = malloc(strlen(workspace) + 24);
     manifest = malloc(strlen(workspace) + 32);
@@ -127,7 +136,7 @@ static int shrink_image(int argc, const char **argv) {
     sprintf(checktree, "%s/verification", workspace);
     sprintf(checkjson, "%s/verification.json", workspace);
     if (export_manifest(path, NULL, tree, manifest) || load_config(&p, manifest) ||
-        (argc == 4 && (size % p.bs || size < hfs_minimum_size(p.bs))))
+        (!minimumMode && (size % p.bs || size < hfs_minimum_size(p.bs))))
         goto done;
     fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0)
@@ -139,15 +148,17 @@ static int shrink_image(int argc, const char **argv) {
     p.preserve_uuid = 1;
     p.tree = tree;
     p.manifest = manifest;
-    if (argc == 3) {
+    if (minimumMode) {
         /* Minimum capacity. Every content byte occupies storage, so the
          * decoded byte total hints near the answer, but the importer also
          * recreates decmpfs compression and hardlink sharing, so the true
          * minimum can lie below that sum. Probe from the hint, then bisect
          * the range below it. The lower bound comes from the probe's own
-         * used space: the formatter's reservations are constant past
-         * 512 MiB, so there the minimum equals that used space. The search
-         * floor is the formatter's own minimum for this block size. */
+         * used space plus any requested buffer: the formatter's
+         * reservations are constant past 512 MiB, so there the minimum
+         * equals that used space. The search floor is the formatter's own
+         * minimum for this block size. With a buffer, every fit must also
+         * leave at least that many bytes free. */
         uint64_t content = 0;
         uint64_t minimum = hfs_minimum_size(p.bs);
         uint64_t hint = minimum;
@@ -173,9 +184,15 @@ static int shrink_image(int argc, const char **argv) {
             if (hint > FIT_UNLIMITED)
                 hint = FIT_UNLIMITED;
         }
-        fprintf(stderr, "shrink: planning the minimum capacity from a %llu MiB hint\n",
-                (unsigned long long)(hint / FIT_MIB));
-        planned = fit_plan(build_image, &p, hint, FIT_UNLIMITED, 0, 0, &image);
+        if (buffer)
+            fprintf(stderr, "shrink: planning the minimum capacity with a %llu MiB buffer"
+                            " from a %llu MiB hint\n",
+                    (unsigned long long)((buffer + FIT_MIB - 1) / FIT_MIB),
+                    (unsigned long long)(hint / FIT_MIB));
+        else
+            fprintf(stderr, "shrink: planning the minimum capacity from a %llu MiB hint\n",
+                    (unsigned long long)(hint / FIT_MIB));
+        planned = fit_plan(build_image, &p, hint, FIT_UNLIMITED, 0, buffer, &image);
         if (planned == 2) {
             fprintf(stderr, "contents cannot fit\n");
             goto done;
@@ -187,11 +204,18 @@ static int shrink_image(int argc, const char **argv) {
         {
             uint64_t used = image.size - image.free_bytes;
             uint64_t lo = minimum;
-            if (image.size > 512 * FIT_MIB)
-                lo = (used / FIT_MIB) * FIT_MIB;
+            if (image.size > 512 * FIT_MIB) {
+                /* Same-interval bound: size must cover used plus buffer. */
+                uint64_t need = used + buffer;
+                if (need >= used) {
+                    uint64_t loBound = (need / FIT_MIB) * FIT_MIB;
+                    if (loBound > lo)
+                        lo = loBound;
+                }
+            }
             if (lo + FIT_MIB <= image.size) {
                 fit_image lower = {0};
-                int below = fit_plan(build_image, &p, lo, image.size - FIT_MIB, 0, 0, &lower);
+                int below = fit_plan(build_image, &p, lo, image.size - FIT_MIB, 0, buffer, &lower);
                 if (below == 0) {
                     fit_release(&image);
                     image = lower;
@@ -204,7 +228,10 @@ static int shrink_image(int argc, const char **argv) {
             }
         }
         if (image.size >= (uint64_t)original.st_size) {
-            fprintf(stderr, "image is already at or below the minimum rebuild capacity\n");
+            if (buffer)
+                fprintf(stderr, "image is already at or below the minimum rebuild capacity plus the requested buffer\n");
+            else
+                fprintf(stderr, "image is already at or below the minimum rebuild capacity\n");
             goto done;
         }
     } else if (fit_probe(size, build_image, &p, &image)) {
@@ -231,6 +258,9 @@ done:
         json_object_put(a);
     if (b)
         json_object_put(b);
+    /* The supervising parent removes the workspace tree itself; this
+     * process only owns (and must free) the path string. */
+    free(workspace);
     free(tree);
     free(manifest);
     free(checktree);

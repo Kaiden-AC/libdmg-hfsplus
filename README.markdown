@@ -120,11 +120,14 @@ ownership or xattrs:
     hfsplus smaller.raw fit tree --manifest manifest.json [--size N] [--reserve N] [--maximum N]
     hfsplus root.raw shrink 64m
     hfsplus root.raw shrink
+    hfsplus root.raw shrink +30m
 
 `grow` extends a bare volume in place and accepts the same k/m/g/t size
 suffixes; it refuses to shrink and reports failures with a nonzero status.
 `shrink` without a size argument rebuilds the image at the minimum
-capacity that still fits its contents (an explicit size still works);
+capacity that still fits its contents, and `shrink +<size>` rebuilds at
+that minimum with at least the given buffer left free (an explicit size
+still works); sizes accept the same k/m/g/t suffixes throughout.
 `capacity` prints a UDIF image's uncompressed disk capacity in bytes,
 taken from the koly trailer, and needs `-k` for encrypted images. `tar`
 archives a subtree (or the whole filesystem with `tar /`) as ustar with
