@@ -135,10 +135,15 @@ GNU long-name extensions, preserving directories, files including
 compressed ones, symlinks, permissions, ownership and modification
 times; `untar` restores such archives in place, since entry paths are
 volume-root-relative, and accepts gzip-compressed tarballs directly
-(`.tar.gz`/`.tgz`, detected by content). bzip2/xz-compressed archives
-are refused with a pointer to decompress them first. Symmetrically,
-giving `tar` an output name ending in `.gz` or `.tgz` (any case)
-writes a gzip-compressed archive; stdout stays uncompressed.
+(`.tar.gz`/`.tgz`, detected by content). It also accepts POSIX PAX
+extended headers (honouring `path`, `linkpath`, `size`, `uid`, `gid`
+and `mtime`, and ignoring metadata it does not model the way GNU tar
+warns and skips), strips leading slashes from member names, and
+tolerates trailing garbage after the archive end or gzip stream, like
+GNU tar. bzip2/xz-compressed archives are refused with a pointer to
+decompress them first. Symmetrically, giving `tar` an output name
+ending in `.gz` or `.tgz` (any case) writes a gzip-compressed archive;
+stdout stays uncompressed.
 
 Export paths must be new. Keep `manifest.json.files/` beside the JSON file.
 Import requires a fresh empty volume with matching case mode and block size.

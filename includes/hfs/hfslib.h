@@ -16,7 +16,10 @@ extern "C" {
 	void extractAllInFolder(HFSCatalogNodeID folderID, Volume* volume);
 	int copyAcrossVolumes(Volume* volume1, Volume* volume2, char* path1, char* path2);
 
-	/* Extracts regular files, directories and symlinks from V7/USTAR/GNU tar.
+	/* Extracts regular files, directories and symlinks from V7/USTAR/GNU/PAX tar,
+	 * tolerating non-fatal quirks GNU tar accepts: unknown PAX keywords, leading
+	 * slashes in member names (made volume-root-relative), a lone or missing
+	 * end-of-archive marker and trailing garbage after it.
 	 * Validates the entire archive first; unsupported entry types fail validation.
 	 * Paths are limited to 4095 bytes, components to 255, link targets to 1023.
 	 * Applies each entry's mode, ownership and modification time.
