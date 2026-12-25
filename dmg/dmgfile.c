@@ -11,6 +11,15 @@
 #include <dmg/adc.h>
 #include <dmg/dmgfile.h>
 
+static void initRunCache(DMG* dmg) {
+	memset(dmg->runs, 0, sizeof(dmg->runs));
+	dmg->runCurrent = -1;
+	dmg->runNext = 0;
+	dmg->runData = NULL;
+	dmg->runStart = 0;
+	dmg->runEnd = 0;
+}
+
 static void cacheRun(DMG* dmg, BLKXTable* blkx, int run) {
 	size_t bufferSize;
 	size_t inBufferSize;
@@ -22,11 +31,9 @@ static void cacheRun(DMG* dmg, BLKXTable* blkx, int run) {
 	void* runData;
 
 	bufferSize = SECTOR_SIZE * blkx->runs[run].sectorCount;
-	/* Compressed runs can be larger than their decompressed output, so the
-	 * input buffer must always hold the full compressed length. */
+	/* Compressed runs can exceed their decompressed size. */
 	inBufferSize = (blkx->runs[run].compLength > bufferSize) ? blkx->runs[run].compLength : bufferSize;
 
-	/* Round-robin eviction; a hot run survives until the hand comes back. */
 	slot = dmg->runNext;
 	dmg->runNext = (slot + 1) % DMG_RUN_CACHE;
 
@@ -43,8 +50,6 @@ static void cacheRun(DMG* dmg, BLKXTable* blkx, int run) {
 	switch(blkx->runs[run].type) {
 		case BLOCK_ADC:
 		{
-			/* One run is one ADC stream: consume it in a single pass and
-			 * refuse truncated or corrupt data instead of looping on it. */
 			size_t consumed;
 			ASSERT(dmg->dmg->read(dmg->dmg, inBuffer, blkx->runs[run].compLength) == blkx->runs[run].compLength, "fread");
 			consumed = adc_decompress(blkx->runs[run].compLength, inBuffer, bufferSize, runData, &have);
@@ -99,7 +104,6 @@ static void cacheRun(DMG* dmg, BLKXTable* blkx, int run) {
 	dmg->runCurrent = slot;
 }
 
-/* Make the cached run covering location current, or -1 if none does. */
 static int findRun(DMG* dmg, off_t location) {
 	int i;
 
@@ -121,8 +125,6 @@ static void cacheOffset(DMG* dmg, off_t location) {
 
 	for(i = 0; i < dmg->numBLKX; i++) {
 		if(sector >= dmg->blkx[i]->firstSectorNumber && sector < (dmg->blkx[i]->firstSectorNumber + dmg->blkx[i]->sectorCount)) {
-			/* A previously decompressed run may already cover this offset;
-			 * finding it avoids repeating the decompression work. */
 			int slot = findRun(dmg, location);
 			if(slot >= 0) {
 				dmg->runData = dmg->runs[slot].data;
@@ -155,9 +157,6 @@ static int dmgFileRead(io_func* io, off_t location, size_t size, void *buffer) {
 
 	if(location < dmg->runStart || location >= dmg->runEnd) {
 		cacheOffset(dmg, location);
-		/* A well-formed blkx covers every sector with some run type. If
-		 * nothing covers this offset the image is corrupt or truncated;
-		 * fail instead of spinning or serving uninitialized memory. */
 		if(location < dmg->runStart || location >= dmg->runEnd) {
 			fprintf(stderr, "Error: DMG block runs do not cover offset %lld\n", (long long)location);
 			return FALSE;
@@ -258,19 +257,7 @@ io_func* openDmgFile(AbstractFile* abstractIn) {
 
 	dmg->offset = 0;
 
-	{
-		int slot;
-		for(slot = 0; slot < DMG_RUN_CACHE; slot++) {
-			dmg->runs[slot].data = NULL;
-			dmg->runs[slot].start = 0;
-			dmg->runs[slot].end = 0;
-		}
-	}
-	dmg->runCurrent = -1;
-	dmg->runNext = 0;
-	dmg->runData = NULL;
-	dmg->runStart = 0;
-	dmg->runEnd = 0;
+	initRunCache(dmg);
 	cacheOffset(dmg, 0);
 
 	toReturn = (io_func*) malloc(sizeof(io_func));
@@ -284,9 +271,7 @@ io_func* openDmgFile(AbstractFile* abstractIn) {
 	return toReturn;
 }
 
-/* Locate the requested (or the first HFS/HFSX) partition in an image that
- * begins with a Driver Descriptor Record, and report its byte offset.
- * Images without a partition map are used whole. */
+/* Byte offset of the requested, or first HFS/HFSX, partition; 0 without a partition map. */
 static int locatePartition(io_func* io, int partition, uint64_t* offsetOut) {
 	Partition* partitions;
 	Partition* partitionCursor;
@@ -303,7 +288,6 @@ static int locatePartition(io_func* io, int partition, uint64_t* offsetOut) {
 	flipDriverDescriptorRecord(ddm, FALSE);
 
 	if(ddm->sbSig != DRIVER_DESCRIPTOR_SIGNATURE) {
-		/* No partition map: the whole image is the volume. */
 		*offsetOut = 0;
 		return TRUE;
 	}
@@ -326,8 +310,6 @@ static int locatePartition(io_func* io, int partition, uint64_t* offsetOut) {
 	flipPartitionMultiple(partitions, FALSE, FALSE, BlockSize);
 	numPartitions = partitions->pmMapBlkCnt;
 
-	/* A real Apple partition map has a handful of entries; anything wild
-	 * here is corruption, not a map worth allocating. */
 	if(numPartitions <= 0 || numPartitions > 1024) {
 		fprintf(stderr, "Error: invalid partition count %d.\n", numPartitions);
 		free(partitions);
@@ -355,14 +337,15 @@ static int locatePartition(io_func* io, int partition, uint64_t* offsetOut) {
 			free(partitions);
 			return FALSE;
 		}
-		*offsetOut = ((Partition*)((uint8_t*)partitions + (partition * BlockSize)))->pmPyPartStart * BlockSize;
+		*offsetOut = (uint64_t)((Partition*)((uint8_t*)partitions + (partition * BlockSize)))->pmPyPartStart * BlockSize;
 	} else {
 		int found = FALSE;
 
 		partitionCursor = partitions;
 		for(i = 0; i < numPartitions; i++) {
-			if(strcmp((char*)partitionCursor->pmParType, "Apple_HFSX") == 0 || strcmp((char*)partitionCursor->pmParType, "Apple_HFS") == 0) {
-				*offsetOut = partitionCursor->pmPyPartStart * BlockSize;
+			if(strncmp((char*)partitionCursor->pmParType, "Apple_HFSX", sizeof(partitionCursor->pmParType)) == 0 ||
+			   strncmp((char*)partitionCursor->pmParType, "Apple_HFS", sizeof(partitionCursor->pmParType)) == 0) {
+				*offsetOut = (uint64_t)partitionCursor->pmPyPartStart * BlockSize;
 				found = TRUE;
 				break;
 			}
@@ -397,8 +380,6 @@ io_func* openDmgFilePartition(AbstractFile* abstractIn, int partition) {
 	return toReturn;
 }
 
-/* Passthrough io for whole-disk flat images: reads and writes are offset
- * into the located HFS/HFSX partition of the underlying file. */
 static int plainFileRead(io_func* io, off_t location, size_t size, void *buffer) {
 	DMG* dmg = (DMG*) io->data;
 	AbstractFile* file = dmg->dmg;
@@ -429,10 +410,6 @@ static int plainFileWrite(io_func* io, off_t location, size_t size, void *buffer
 	return file->write(file, buffer, size) == size;
 }
 
-/* Open a bare whole-disk image (one that starts with a Driver Descriptor
- * Record and an Apple partition map) and expose its HFS/HFSX partition.
- * A negative partition selects the first HFS/HFSX entry, like the DMG
- * counterpart. */
 io_func* openFlatFilePartition(AbstractFile* abstractIn, int partition) {
 	io_func* toReturn;
 	DMG* dmg;
@@ -447,19 +424,7 @@ io_func* openFlatFilePartition(AbstractFile* abstractIn, int partition) {
 	dmg->resources = NULL;
 	dmg->numBLKX = 0;
 	dmg->blkx = NULL;
-	{
-		int slot;
-		for(slot = 0; slot < DMG_RUN_CACHE; slot++) {
-			dmg->runs[slot].data = NULL;
-			dmg->runs[slot].start = 0;
-			dmg->runs[slot].end = 0;
-		}
-	}
-	dmg->runCurrent = -1;
-	dmg->runNext = 0;
-	dmg->runData = NULL;
-	dmg->runStart = 0;
-	dmg->runEnd = 0;
+	initRunCache(dmg);
 	dmg->offset = 0;
 
 	toReturn = (io_func*) malloc(sizeof(io_func));

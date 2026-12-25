@@ -404,11 +404,7 @@ int writeExtents(RawFile* rawFile) {
 		extentKey.forkType = forkType(rawFile);
 		extentKey.fileID = rawFile->id;
 
-		/* Overflow records are keyed by the fork-relative logical block
-		 * of the first extent they describe, as TN1150 specifies and as
-		 * readExtents and removeExtents look them up. The old code keyed
-		 * them by the physical disk block, which readers could never
-		 * find again. */
+		/* Overflow records are keyed by fork-relative logical block (TN1150). */
 		currentExtent = 0;
 		recordStart = logicalBlock;
 		memset(descriptor, 0, sizeof(HFSPlusExtentRecord));
@@ -416,8 +412,7 @@ int writeExtents(RawFile* rawFile) {
 		while(extent != NULL) {
 			if(currentExtent == 8) {
 				extentKey.startBlock = recordStart;
-				/* addToBTree stores record content verbatim, so the extent
-				 * descriptors must be in disk byte order when handed over. */
+				/* addToBTree stores records verbatim, so hand it disk byte order. */
 				flipExtentRecord((HFSPlusExtentRecord*)descriptor);
 				addToBTree(rawFile->volume->extentsTree, (BTKey*)(&extentKey), sizeof(HFSPlusExtentRecord), (unsigned char *)(&(descriptor[0])));
 				flipExtentRecord((HFSPlusExtentRecord*)descriptor);

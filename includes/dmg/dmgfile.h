@@ -15,8 +15,7 @@ typedef struct DMG {
 	ResourceKey* resources;
 	uint32_t numBLKX;
 	BLKXTable** blkx;
-	/* Decompressed-run cache. runData/runStart/runEnd always mirror the
-	 * current slot, whose data the cache owns; callers must not free it. */
+	/* runData/runStart/runEnd alias the current runs[] slot, which owns the data. */
 #define DMG_RUN_CACHE 8
 	struct {
 		void* data;

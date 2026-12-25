@@ -29,8 +29,7 @@ int extractDmg(AbstractFile* abstractIn, AbstractFile* abstractOut, int partNum)
 			blkxData = blkxData->next;
 		}
 		if(blkxData == NULL) {
-			/* A whole-disk image converted without a partition map has one
-			 * blkx not named after an HFS partition; it is the volume. */
+			/* No Apple_HFS blkx: a whole-disk image converted without a partition map. */
 			blkxData = firstBlkx;
 		}
 	} else {

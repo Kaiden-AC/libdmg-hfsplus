@@ -45,11 +45,7 @@ static uint32_t le32read(const uint8_t* p) {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* Decode one compressed block of expected uncompressed length into out,
- * which must have room for expected + 1 bytes. The raw-prefix and codec
- * selection mirrors the checked manifest decoder: blocks that would grow
- * under compression are stored raw behind a one-byte marker (0xff for the
- * zlib/LZFSE families, 0x06 for LZVN), and types 9/10 are always raw. */
+/* out needs expected + 1 bytes. Blocks that would grow are stored raw behind 0xff (zlib/LZFSE) or 0x06 (LZVN). */
 static void decodeBlock(HFSPlusCompressed* data, const uint8_t* p, size_t size, uint32_t expected, uint8_t* out) {
 	uint32_t type = data->decmpfs->flags;
 	uLongf n = expected;
@@ -115,13 +111,10 @@ static int compressedRead(io_func* io, off_t location, size_t size, void *buffer
 		if(size == 0)
 			break;
 
-		/* Inline types are fully cached when the file is opened, so only
-		 * resource-fork based types ever get here. */
 		if(!data->io) {
 			hfs_panic("decmpfs: read past the end of an inline compressed file");
 		}
 
-		/* Cache one 64 KiB block from the resource fork. */
 		{
 			uint32_t type = data->decmpfs->flags;
 			uint64_t declared = data->decmpfs->size;
@@ -148,9 +141,7 @@ static int compressedRead(io_func* io, off_t location, size_t size, void *buffer
 					hfs_panic("decmpfs: compressed block out of bounds");
 				}
 			} else {
-				/* Types 8/10/12: the resource fork starts with a table of
-				 * (blocks + 1) little-endian offsets; block i spans
-				 * offsets[i]..offsets[i+1]. */
+				/* Types 8/10/12: the resource fork begins with blocks + 1 little-endian offsets. */
 				uint64_t blocks = (declared + 0xFFFF) / 0x10000;
 				uint8_t pair[8];
 				uint32_t start;
@@ -372,7 +363,6 @@ io_func* openHFSPlusCompressed(Volume* volume, HFSPlusCatalogFile* file) {
 
 	type = data->decmpfs->flags;
 	if(type == 1 || type == 3 || type == 7 || type == 9 || type == 11) {
-		/* Inline: the payload after the 16-byte header is the whole file. */
 		data->cached = (uint8_t*) malloc(data->decmpfs->size + 1);
 		if(data->cached == NULL) {
 			hfs_panic("malloc");
@@ -430,8 +420,6 @@ io_func* openHFSPlusCompressed(Volume* volume, HFSPlusCatalogFile* file) {
 			flipRsrcBlock(&data->blocks->blocks[i]);
 		}
 	} else if(type == 8 || type == 10 || type == 12) {
-		/* The block offsets live in the resource fork itself and are
-		 * fetched per block while reading. */
 		data->io = openRawFile(file->fileID, &file->resourceFork, (HFSPlusCatalogRecord*)file, volume);
 		if(!data->io) {
 			hfs_panic("error opening resource fork");

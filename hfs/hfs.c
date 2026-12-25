@@ -168,10 +168,6 @@ void cmd_add(Volume* volume, int argc, const char *argv[]) {
 	add_hfs(volume, inFile, argv[2]);
 }
 
-/* Gzip-backed AbstractFile shared by untar (reading) and tar (writing).
- * The checked tar reader reads mostly sequentially, so gzseek suffices:
- * one counting pass for the decompressed length, then forward seeks.
- * The writer side only writes. */
 static size_t gzFileReadWrapper(AbstractFile* file, void* data, size_t len) {
 	gzFile gz = (gzFile)file->data;
 	size_t done = 0;
@@ -211,9 +207,7 @@ static off_t gzFileTellWrapper(AbstractFile* file) {
 }
 
 static off_t gzFileGetLengthWrapper(AbstractFile* file) {
-	/* gzseek(SEEK_END) is not portable across zlib builds (observed
-	 * returning -1), so count through the stream instead. The checked
-	 * reader only ever needs the total decompressed size once. */
+	/* zlib's gzseek does not support SEEK_END, so count through the stream. */
 	gzFile gz = (gzFile)file->data;
 	unsigned char sink[65536];
 	off_t pos = gzseek(gz, 0, SEEK_CUR);
@@ -254,10 +248,6 @@ static AbstractFile* createAbstractFileFromGzFile(gzFile gz) {
 	return toReturn;
 }
 
-/* Open an untar input by content, not by name: gzip streams are wrapped
- * for transparent decompression, plain tars as before. bzip2/xz inputs
- * get a clear refusal (only zlib is linked). The returned file is owned
- * by the caller; diagnostics are printed here on failure. */
 static AbstractFile* openArchiveFile(const char* path) {
 	unsigned char magic[6];
 	size_t got;
@@ -317,10 +307,7 @@ int cmd_untar(Volume* volume, int argc, const char *argv[]) {
 	return result ? 0 : 1;
 }
 
-/* Writing cannot sniff intent the way reading can, so gzip output is
- * selected by name: an output ending in .gz or .tgz (any case) is
- * written compressed. Stdout ("-") always stays plain; pipe it
- * through gzip(1) if a compressed stream is wanted there. */
+/* Output is gzipped by name (.gz/.tgz); stdout stays plain. */
 static int hasGzipSuffix(const char* name) {
 	size_t len = strlen(name);
 
@@ -553,9 +540,7 @@ int main(int argc, const char *argv[]) {
 
 	TestByteOrder();
 
-	/* Optional FileVault key: hfsplus <image-file> -k <key> <command> ...
-	 * The vector is compacted in place so that every command below still
-	 * sees the image path in argv[1] and its own arguments from argv[2]. */
+	/* hfsplus <image> -k <key> <command> ...: drop -k <key> so commands see their usual argv. */
 	if(argc >= 3 && strcmp(argv[2], "-k") == 0) {
 		int i;
 
@@ -590,12 +575,12 @@ int main(int argc, const char *argv[]) {
 		return 0;
 	}
 	if(argc >= 3 && (!strcmp(argv[2], "inventory") || !strcmp(argv[2], "extractfiles")))
-		return hfs_manifest_command_key(argc, argv, fvKey);
+		return hfs_manifest_command(argc, argv, fvKey);
 	if(argc >= 5 && (strcmp(argv[2], "extractall") == 0 || strcmp(argv[2], "addall") == 0 || strcmp(argv[2], "validateall") == 0)) {
 		int i;
 		for(i = 3; i < argc; i++)
 			if(strcmp(argv[i], "--manifest") == 0)
-				return hfs_manifest_command_key(argc, argv, fvKey);
+				return hfs_manifest_command(argc, argv, fvKey);
 	}
 
 	if(argc < 3) {

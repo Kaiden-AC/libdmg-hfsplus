@@ -73,7 +73,7 @@ static int export_manifest(const char *image, fit_image *memory, const char *tre
     if (child == 0) {
         fit_follow_parent(parent);
         int ret = memory ? hfs_manifest_export_memory(fit_io(memory->data, memory->size), tree, json)
-                         : hfs_manifest_command(6, args);
+                         : hfs_manifest_command(6, args, NULL);
         fflush(NULL);
         _exit(ret ? 1 : 0);
     }
@@ -109,9 +109,8 @@ static int shrink_image(int argc, const char **argv) {
     if (fit_supervise(path, "hfs-shrink", &workspace))
         goto done;
     if (argc == 3) {
-        minimumMode = TRUE; /* minimum capacity: search, do not take an explicit size */
+        minimumMode = TRUE;
     } else if (argc == 4 && argv[3][0] == '+') {
-        /* Minimum capacity with at least this much left free, e.g. +30m. */
         if (!fit_size(argv[3] + 1, &buffer)) {
             fprintf(stderr, "shrink: invalid buffer size '%s' (expected e.g. +30m)\n", argv[3]);
             goto done;
@@ -149,16 +148,7 @@ static int shrink_image(int argc, const char **argv) {
     p.tree = tree;
     p.manifest = manifest;
     if (minimumMode) {
-        /* Minimum capacity. Every content byte occupies storage, so the
-         * decoded byte total hints near the answer, but the importer also
-         * recreates decmpfs compression and hardlink sharing, so the true
-         * minimum can lie below that sum. Probe from the hint, then bisect
-         * the range below it. The lower bound comes from the probe's own
-         * used space plus any requested buffer: the formatter's
-         * reservations are constant past 512 MiB, so there the minimum
-         * equals that used space. The search floor is the formatter's own
-         * minimum for this block size. With a buffer, every fit must also
-         * leave at least that many bytes free. */
+        /* Decoded content size is only a hint: recompression and hardlink sharing can fit below it, so bisect beneath it too. */
         uint64_t content = 0;
         uint64_t minimum = hfs_minimum_size(p.bs);
         uint64_t hint = minimum;
@@ -199,13 +189,11 @@ static int shrink_image(int argc, const char **argv) {
         }
         if (planned)
             goto done;
-        /* Something at or above the hint fits; look below it for the true
-         * minimum, which compression or hardlink sharing may reach. */
         {
             uint64_t used = image.size - image.free_bytes;
             uint64_t lo = minimum;
             if (image.size > 512 * FIT_MIB) {
-                /* Same-interval bound: size must cover used plus buffer. */
+                /* Past 512 MiB the formatter overhead is constant, so used + buffer bounds the minimum. */
                 uint64_t need = used + buffer;
                 if (need >= used) {
                     uint64_t loBound = (need / FIT_MIB) * FIT_MIB;
@@ -224,7 +212,6 @@ static int shrink_image(int argc, const char **argv) {
                         fit_release(&lower);
                     goto done;
                 }
-                /* below == 2: nothing smaller fits; image.size is the minimum */
             }
         }
         if (image.size >= (uint64_t)original.st_size) {
@@ -258,8 +245,6 @@ done:
         json_object_put(a);
     if (b)
         json_object_put(b);
-    /* The supervising parent removes the workspace tree itself; this
-     * process only owns (and must free) the path string. */
     free(workspace);
     free(tree);
     free(manifest);

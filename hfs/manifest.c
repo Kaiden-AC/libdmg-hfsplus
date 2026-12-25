@@ -1053,10 +1053,7 @@ static int extractfiles(int argc,const char** argv, const char* key) {
     free(line); closeVolume(c.volume); CLOSE(io); close(c.tree); return 0;
 }
 
-int hfs_manifest_command(int argc, const char **argv) {
-    return hfs_manifest_command_key(argc, argv, NULL);
-}
-int hfs_manifest_command_key(int argc, const char **argv, const char *key) {
+int hfs_manifest_command(int argc, const char **argv, const char *key) {
     if(argc>=3 && !strcmp(argv[2],"extractfiles")) return extractfiles(argc,argv,key);
     return manifest_command(argc,argv,NULL,key);
 }

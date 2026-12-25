@@ -727,9 +727,7 @@ static void tarString(char* dest, const unsigned char* field, size_t size) {
 	dest[length] = 0;
 }
 
-/* Reject traversal and components that overflow the catalog's HFSUniStr255.
- * Leading slashes are stripped like GNU tar does (with a warning there) so
- * archives built with absolute member names extract under the volume root. */
+/* Reject traversal and oversized components; strip leading slashes like GNU tar. */
 static int tarPath(char* path) {
 	char* src = path;
 	char* dst = path;
@@ -771,9 +769,7 @@ static int tarParents(char* path, Volume* volume) {
 	return TRUE;
 }
 
-/* Validation-pass mirror of tarParents: every existing path component on
- * the way to an entry must be a folder, or the apply pass would fail after
- * earlier entries have already been written. */
+/* Validation-pass mirror of tarParents. */
 static int tarCheckParents(const char* path, Volume* volume) {
 	char* copy = strdup(path);
 	char* p;
@@ -898,11 +894,7 @@ static int tarExtract(Volume* volume, char* name, const char* target, char type,
 	}
 }
 
-/* POSIX PAX extended headers (typeflags x and g). Standard keywords
- * override the ustar header for the following entry (x) or all following
- * entries (g). Unknown keywords (SCHILY.*, LIBARCHIVE.*, atime, ctime,
- * ...) are non-fatal metadata we do not model; GNU tar warns and skips
- * them, and so do we. Malformed record framing is still rejected. */
+/* PAX x/g headers. Keywords we do not model are ignored, as GNU tar does. */
 typedef struct {
 	int havePath, haveLinkpath, haveSize, haveUid, haveGid, haveMtime;
 	char path[TAR_PATH_SIZE];
@@ -1018,7 +1010,6 @@ static int tarPaxApply(TarPaxFields* f, const unsigned char* data, size_t length
 			if(valueLength == 0) f->haveMtime = 0;
 			else if(tarPaxTime(value, valueLength, &v) && v <= 0x7FFFFFFF) { f->mtime = v; f->haveMtime = 1; }
 		}
-		/* Unmodelled keywords are ignored, as GNU tar does with warnings. */
 		pos = end;
 	}
 	return TRUE;
@@ -1055,14 +1046,10 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 		for(i = 0; i < 512 && !block[i]; i++) { }
 		if(i == 512) {
 			if(haveName || haveLink) return FALSE;
-			/* End of archive. Like GNU tar, accept a lone zero block and
-			 * ignore anything after it (zero padding or trailing garbage);
-			 * a missing terminator after complete entries is also accepted. */
+			/* Like GNU tar, stop at the first zero block and ignore what follows. */
 			if(!extract && needed > credit &&
 			   needed - credit > volume->volumeHeader->freeBlocks) {
-				/* Refuse before the first write instead of failing with a
-				 * half-applied volume. Catalog and B-tree growth for new
-				 * entries is not counted; keep some headroom. */
+				/* Catalog and B-tree growth is not counted. */
 				fprintf(stderr, "untar: archive needs %" PRIu64 " blocks; volume has %u free"
 					" (grow the volume first if the contents do not replace existing files)\n",
 					needed - credit, volume->volumeHeader->freeBlocks);
@@ -1149,11 +1136,6 @@ static int tarPass(Volume* volume, AbstractFile* tarFile, int extract) {
 		if(!name[0] || !tarPath(name) || (!name[0] && type != '5') ||
 		   (type == '2' && !target[0])) return FALSE;
 		if(!extract) {
-			/* Pre-flight exactly what the apply pass would do: parent
-			 * folders must be folders or creatable, an existing leaf must
-			 * have a compatible type, and a replaced file frees its
-			 * blocks. Without the credit, overwriting tars were falsely
-			 * refused on nearly-full volumes. */
 			HFSPlusCatalogRecord* existing;
 			if(!tarCheckParents(name, volume)) {
 				fprintf(stderr, "untar: a parent of %s exists and is not a folder\n", name);
@@ -1223,12 +1205,6 @@ void hfs_untar(Volume* volume, AbstractFile* tarFile) {
 	(void)hfs_untar_checked(volume, tarFile);
 }
 
-/* --------------------------------------------------------------------
- * Archive writing: the inverse of hfs_untar_checked. Emits USTAR headers
- * with GNU long-name/long-link extensions for oversized fields, exactly
- * the shapes the checked reader accepts. Paths in the archive are
- * relative to the volume root so that untar restores them in place.
- * -------------------------------------------------------------------- */
 
 static int tarPutNumber(char* field, size_t len, uint64_t value) {
 	uint64_t capacity = 1;
@@ -1289,8 +1265,7 @@ static int tarWriteHeaderBlock(AbstractFile* out, const char* name, uint64_t mod
 
 	length = strlen(name);
 	if(length > 99) {
-		/* The preceding GNU long-name entry carries the full name; the
-		 * header field holds a truncated copy, like GNU tar writes. */
+		/* The preceding GNU long-name entry carries the full name. */
 		length = 99;
 	}
 	memcpy(block, name, length);
@@ -1320,8 +1295,7 @@ static int tarWriteHeaderBlock(AbstractFile* out, const char* name, uint64_t mod
 	return out->write(out, block, 512) == 512;
 }
 
-/* GNU long-name/long-link extension entry: the payload includes the NUL
- * and the size counts it, which is what the checked reader requires. */
+/* The size counts the trailing NUL, as tarPass requires. */
 static int tarWriteLongEntry(AbstractFile* out, char type, const char* value) {
 	size_t size = strlen(value) + 1;
 	unsigned char block[512];
@@ -1440,7 +1414,6 @@ static int tarSymlinkTarget(Volume* volume, HFSPlusCatalogFile* file, char* targ
 	if(ok) {
 		target[size] = '\0';
 		if(strlen(target) != size) {
-			/* embedded NUL: not a clean symlink target */
 			return FALSE;
 		}
 	}
@@ -1497,6 +1470,14 @@ static int tarWalkEntry(Volume* volume, CatalogRecordList* list, const char* pre
 	return ok;
 }
 
+static int tarNameIsAscii(const HFSUniStr255* name) {
+	uint16_t i;
+	for(i = 0; i < name->length; i++) {
+		if(name->unicode[i] > 0x7F) return FALSE;
+	}
+	return TRUE;
+}
+
 static int tarWalkFolder(Volume* volume, HFSCatalogNodeID folderID, const char* prefix, AbstractFile* out) {
 	CatalogRecordList* list;
 	CatalogRecordList* theList;
@@ -1506,6 +1487,9 @@ static int tarWalkFolder(Volume* volume, HFSCatalogNodeID folderID, const char* 
 
 	while(list != NULL && ok) {
 		char* name = unicodeToAscii(&list->name);
+		if(!tarNameIsAscii(&list->name)) {
+			fprintf(stderr, "tar: warning: non-ASCII name stored lossily under %s/: %s\n", prefix[0] ? prefix : "", name);
+		}
 		if(name[0] == '\0' || strncmp(name, ".HFS+ Private Directory Data", sizeof(".HFS+ Private Directory Data") - 1) == 0) {
 			free(name);
 			list = list->next;
@@ -1533,7 +1517,6 @@ int hfs_tar_checked(Volume* volume, const char* path, AbstractFile* output) {
 		return FALSE;
 	}
 
-	/* Entry paths are volume-root-relative; untar restores them in place. */
 	src = path;
 	while(*src == '/') {
 		src++;
@@ -1557,7 +1540,6 @@ int hfs_tar_checked(Volume* volume, const char* path, AbstractFile* output) {
 	if(record->recordType == kHFSPlusFolderRecord) {
 		HFSPlusCatalogFolder* folder = (HFSPlusCatalogFolder*)record;
 		if(!isRoot) {
-			/* Emit the folder itself so its mode and ownership survive. */
 			ok = tarEntry(output, prefix, folder->permissions.fileMode, folder->permissions.ownerID,
 				folder->permissions.groupID, 0, APPLE_TO_UNIX_TIME(folder->contentModDate), '5', NULL);
 		} else {
