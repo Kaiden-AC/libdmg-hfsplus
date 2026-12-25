@@ -73,7 +73,7 @@ static int export_manifest(const char *image, fit_image *memory, const char *tre
     if (child == 0) {
         fit_follow_parent(parent);
         int ret = memory ? hfs_manifest_export_memory(fit_io(memory->data, memory->size), tree, json)
-                         : hfs_manifest_command(6, args);
+                         : hfs_manifest_command(6, args, NULL);
         fflush(NULL);
         _exit(ret ? 1 : 0);
     }
@@ -97,16 +97,32 @@ static void normalize_journal(json_object *doc) {
 }
 static int shrink_image(int argc, const char **argv) {
     const char *path = argv[1];
-    uint64_t size;
+    uint64_t size = 0;
+    uint64_t buffer = 0;
+    int minimumMode = FALSE;
     struct stat original;
     fit_image image = {0};
     plan_context p = {0};
     char *workspace = NULL, *tree = NULL, *manifest = NULL, *checktree = NULL, *checkjson = NULL;
     json_object *a = NULL, *b = NULL;
     int ret = 1, fd;
-    if (argc != 4 || !fit_size(argv[3], &size) || fit_supervise(path, "hfs-shrink", &workspace) ||
-        lstat(path, &original) || (!S_ISREG(original.st_mode) || original.st_nlink != 1) ||
-        size >= (uint64_t)original.st_size || hfs_verify_image(path))
+    if (fit_supervise(path, "hfs-shrink", &workspace))
+        goto done;
+    if (argc == 3) {
+        minimumMode = TRUE;
+    } else if (argc == 4 && argv[3][0] == '+') {
+        if (!fit_size(argv[3] + 1, &buffer)) {
+            fprintf(stderr, "shrink: invalid buffer size '%s' (expected e.g. +30m)\n", argv[3]);
+            goto done;
+        }
+        minimumMode = TRUE;
+    } else if (argc != 4 || !fit_size(argv[3], &size)) {
+        goto done;
+    }
+    if (lstat(path, &original) || (!S_ISREG(original.st_mode) || original.st_nlink != 1) ||
+        hfs_verify_image(path))
+        goto done;
+    if (!minimumMode && size >= (uint64_t)original.st_size)
         goto done;
     tree = malloc(strlen(workspace) + 24);
     manifest = malloc(strlen(workspace) + 32);
@@ -118,8 +134,8 @@ static int shrink_image(int argc, const char **argv) {
     sprintf(manifest, "%s/manifest.json", workspace);
     sprintf(checktree, "%s/verification", workspace);
     sprintf(checkjson, "%s/verification.json", workspace);
-    if (export_manifest(path, NULL, tree, manifest) || load_config(&p, manifest) || size % p.bs ||
-        size < hfs_minimum_size(p.bs))
+    if (export_manifest(path, NULL, tree, manifest) || load_config(&p, manifest) ||
+        (!minimumMode && (size % p.bs || size < hfs_minimum_size(p.bs))))
         goto done;
     fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0)
@@ -131,8 +147,84 @@ static int shrink_image(int argc, const char **argv) {
     p.preserve_uuid = 1;
     p.tree = tree;
     p.manifest = manifest;
-    if (fit_probe(size, build_image, &p, &image) || hfs_verify_memory(image.data, image.size) ||
-        export_manifest(NULL, &image, checktree, checkjson))
+    if (minimumMode) {
+        /* Decoded content size is only a hint: recompression and hardlink sharing can fit below it, so bisect beneath it too. */
+        uint64_t content = 0;
+        uint64_t minimum = hfs_minimum_size(p.bs);
+        uint64_t hint = minimum;
+        int planned;
+        {
+            json_object *doc = json_object_from_file(manifest), *nodes;
+            if (doc && json_object_object_get_ex(doc, "nodes", &nodes) &&
+               json_object_is_type(nodes, json_type_array)) {
+                for (size_t i = 0; i < json_object_array_length(nodes); i++) {
+                    json_object *node = json_object_array_get_idx(nodes, i), *contentJson, *sizeJson;
+                    if (json_object_object_get_ex(node, "content", &contentJson) && contentJson &&
+                       json_object_object_get_ex(contentJson, "size", &sizeJson) && sizeJson)
+                        content += (uint64_t)json_object_get_int64(sizeJson);
+                }
+            }
+            if (doc)
+                json_object_put(doc);
+        }
+        if (content) {
+            uint64_t contentHint = (content / FIT_MIB + 1) * FIT_MIB;
+            if (contentHint > hint)
+                hint = contentHint;
+            if (hint > FIT_UNLIMITED)
+                hint = FIT_UNLIMITED;
+        }
+        if (buffer)
+            fprintf(stderr, "shrink: planning the minimum capacity with a %llu MiB buffer"
+                            " from a %llu MiB hint\n",
+                    (unsigned long long)((buffer + FIT_MIB - 1) / FIT_MIB),
+                    (unsigned long long)(hint / FIT_MIB));
+        else
+            fprintf(stderr, "shrink: planning the minimum capacity from a %llu MiB hint\n",
+                    (unsigned long long)(hint / FIT_MIB));
+        planned = fit_plan(build_image, &p, hint, FIT_UNLIMITED, 0, buffer, &image);
+        if (planned == 2) {
+            fprintf(stderr, "contents cannot fit\n");
+            goto done;
+        }
+        if (planned)
+            goto done;
+        {
+            uint64_t used = image.size - image.free_bytes;
+            uint64_t lo = minimum;
+            if (image.size > 512 * FIT_MIB) {
+                /* Past 512 MiB the formatter overhead is constant, so used + buffer bounds the minimum. */
+                uint64_t need = used + buffer;
+                if (need >= used) {
+                    uint64_t loBound = (need / FIT_MIB) * FIT_MIB;
+                    if (loBound > lo)
+                        lo = loBound;
+                }
+            }
+            if (lo + FIT_MIB <= image.size) {
+                fit_image lower = {0};
+                int below = fit_plan(build_image, &p, lo, image.size - FIT_MIB, 0, buffer, &lower);
+                if (below == 0) {
+                    fit_release(&image);
+                    image = lower;
+                } else if (below != 2) {
+                    if (lower.data)
+                        fit_release(&lower);
+                    goto done;
+                }
+            }
+        }
+        if (image.size >= (uint64_t)original.st_size) {
+            if (buffer)
+                fprintf(stderr, "image is already at or below the minimum rebuild capacity plus the requested buffer\n");
+            else
+                fprintf(stderr, "image is already at or below the minimum rebuild capacity\n");
+            goto done;
+        }
+    } else if (fit_probe(size, build_image, &p, &image)) {
+        goto done;
+    }
+    if (hfs_verify_memory(image.data, image.size) || export_manifest(NULL, &image, checktree, checkjson))
         goto done;
     a = json_object_from_file(manifest);
     b = json_object_from_file(checkjson);
@@ -153,6 +245,7 @@ done:
         json_object_put(a);
     if (b)
         json_object_put(b);
+    free(workspace);
     free(tree);
     free(manifest);
     free(checktree);

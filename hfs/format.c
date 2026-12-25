@@ -49,7 +49,7 @@ static int write_at(format_output *output, uint64_t at, const void *data, size_t
     }
     return 1;
 }
-static int parse_size(const char *s, uint64_t *out) {
+int parse_size(const char *s, uint64_t *out) {
     char *end;
     uint64_t value, mult = 1;
     if (!*s || *s == '-' || *s == '+')

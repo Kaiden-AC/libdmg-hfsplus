@@ -4,4 +4,5 @@
 int hfs_format_command(int argc, const char* argv[]);
 uint64_t hfs_minimum_size(uint32_t bs);
 int hfs_format_memory(io_func *io, uint64_t size, uint32_t bs, const char *name, int sensitive);
+int parse_size(const char* s, uint64_t* out);
 #endif

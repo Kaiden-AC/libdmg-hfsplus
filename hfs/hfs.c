@@ -2,9 +2,12 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
+#include <errno.h>
 #include <unistd.h>
 #include <hfs/hfsplus.h>
 #include <dirent.h>
+#include <zlib.h>
 
 #include <hfs/hfslib.h>
 #include "abstractfile.h"
@@ -13,6 +16,7 @@
 #include "manifest.h"
 #include "format.h"
 #include "verify.h"
+#include "image.h"
 
 int hfs_fit_command(int argc, const char **argv);
 
@@ -164,6 +168,129 @@ void cmd_add(Volume* volume, int argc, const char *argv[]) {
 	add_hfs(volume, inFile, argv[2]);
 }
 
+static size_t gzFileReadWrapper(AbstractFile* file, void* data, size_t len) {
+	gzFile gz = (gzFile)file->data;
+	size_t done = 0;
+
+	while(done < len) {
+		unsigned int want = (len - done > 0x40000000) ? 0x40000000 : (unsigned int)(len - done);
+		int got = gzread(gz, (char*)data + done, want);
+		if(got <= 0) {
+			break;
+		}
+		done += (size_t)got;
+	}
+	return done;
+}
+
+static size_t gzFileWriteWrapper(AbstractFile* file, const void* data, size_t len) {
+	gzFile gz = (gzFile)file->data;
+	size_t done = 0;
+
+	while(done < len) {
+		unsigned int want = (len - done > 0x40000000) ? 0x40000000 : (unsigned int)(len - done);
+		int put = gzwrite(gz, (const char*)data + done, want);
+		if(put <= 0) {
+			break;
+		}
+		done += (size_t)put;
+	}
+	return done;
+}
+
+static int gzFileSeekWrapper(AbstractFile* file, off_t offset) {
+	return gzseek((gzFile)file->data, offset, SEEK_SET) < 0 ? -1 : 0;
+}
+
+static off_t gzFileTellWrapper(AbstractFile* file) {
+	return gztell((gzFile)file->data);
+}
+
+static off_t gzFileGetLengthWrapper(AbstractFile* file) {
+	/* zlib's gzseek does not support SEEK_END, so count through the stream. */
+	gzFile gz = (gzFile)file->data;
+	unsigned char sink[65536];
+	off_t pos = gzseek(gz, 0, SEEK_CUR);
+	off_t total = 0;
+	int got;
+
+	if(pos < 0 || gzseek(gz, 0, SEEK_SET) < 0) {
+		return -1;
+	}
+	while((got = gzread(gz, sink, sizeof(sink))) > 0) {
+		total += got;
+	}
+	if(got < 0 || gzseek(gz, pos, SEEK_SET) < 0) {
+		return -1;
+	}
+	return total;
+}
+
+static void gzFileCloseWrapper(AbstractFile* file) {
+	gzclose((gzFile)file->data);
+	free(file);
+}
+
+static AbstractFile* createAbstractFileFromGzFile(gzFile gz) {
+	AbstractFile* toReturn = (AbstractFile*)malloc(sizeof(AbstractFile));
+
+	if(toReturn == NULL) {
+		return NULL;
+	}
+	toReturn->data = gz;
+	toReturn->read = &gzFileReadWrapper;
+	toReturn->write = &gzFileWriteWrapper;
+	toReturn->seek = &gzFileSeekWrapper;
+	toReturn->tell = &gzFileTellWrapper;
+	toReturn->getLength = &gzFileGetLengthWrapper;
+	toReturn->close = &gzFileCloseWrapper;
+	toReturn->type = AbstractFileTypeFile;
+	return toReturn;
+}
+
+static AbstractFile* openArchiveFile(const char* path) {
+	unsigned char magic[6];
+	size_t got;
+	FILE* probe = fopen(path, "rb");
+
+	if(probe == NULL) {
+		fprintf(stderr, "untar: cannot open %s: %s\n", path, strerror(errno));
+		return NULL;
+	}
+
+	got = fread(magic, 1, sizeof(magic), probe);
+	fclose(probe);
+
+	/* gzip: 1f 8b */
+	if(got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+		gzFile gz = gzopen(path, "rb");
+		if(gz == NULL) {
+			fprintf(stderr, "untar: cannot open %s: %s\n", path, strerror(errno));
+			return NULL;
+		}
+		return createAbstractFileFromGzFile(gz);
+	}
+
+	/* bzip2: "BZh" + level digit */
+	if(got >= 3 && magic[0] == 'B' && magic[1] == 'Z' && magic[2] == 'h') {
+		fprintf(stderr, "untar: %s is bzip2-compressed; decompress it first "
+			"(only gzip tarballs are read directly)\n", path);
+		return NULL;
+	}
+
+	/* xz: fd 37 7a 58 5a 00 */
+	{
+		static const unsigned char xzMagic[6] = {0xfd, '7', 'z', 'X', 'Z', 0x00};
+		if(got >= 6 && memcmp(magic, xzMagic, 6) == 0) {
+			fprintf(stderr, "untar: %s is xz-compressed; decompress it first "
+				"(only gzip tarballs are read directly)\n", path);
+			return NULL;
+		}
+	}
+
+	return createAbstractFileFromFile(fopen(path, "rb"));
+}
+
 int cmd_untar(Volume* volume, int argc, const char *argv[]) {
 	AbstractFile* input;
 	int result;
@@ -171,13 +298,55 @@ int cmd_untar(Volume* volume, int argc, const char *argv[]) {
 		fprintf(stderr, "untar: missing archive path\n");
 		return 1;
 	}
-	input = createAbstractFileFromFile(fopen(argv[1], "rb"));
+	input = openArchiveFile(argv[1]);
 	if(!input) {
-		fprintf(stderr, "untar: cannot open archive\n");
 		return 1;
 	}
 	result = hfs_untar_checked(volume, input);
 	input->close(input);
+	return result ? 0 : 1;
+}
+
+/* Output is gzipped by name (.gz/.tgz); stdout stays plain. */
+static int hasGzipSuffix(const char* name) {
+	size_t len = strlen(name);
+
+	if(len >= 4 && strcasecmp(name + len - 4, ".tgz") == 0) {
+		return TRUE;
+	}
+	if(len >= 3 && strcasecmp(name + len - 3, ".gz") == 0) {
+		return TRUE;
+	}
+	return FALSE;
+}
+
+int cmd_tar(Volume* volume, int argc, const char *argv[]) {
+	AbstractFile* output;
+	int result;
+
+	if(argc != 3) {
+		fprintf(stderr, "usage: hfsplus <image-file> tar <vol-path> <archive.tar[.gz]|->\n");
+		return 1;
+	}
+
+	if(strcmp(argv[2], "-") == 0) {
+		output = createAbstractFileFromFile(stdout);
+	} else if(hasGzipSuffix(argv[2])) {
+		gzFile gz = gzopen(argv[2], "wb");
+		output = gz ? createAbstractFileFromGzFile(gz) : NULL;
+		if(gz && output == NULL) {
+			gzclose(gz);
+		}
+	} else {
+		output = createAbstractFileFromFile(fopen(argv[2], "wb"));
+	}
+	if(output == NULL) {
+		fprintf(stderr, "tar: cannot create archive %s: %s\n", argv[2], strerror(errno));
+		return 1;
+	}
+
+	result = hfs_tar_checked(volume, argv[1], output);
+	output->close(output);
 	return result ? 0 : 1;
 }
 
@@ -300,20 +469,25 @@ void cmd_addall(Volume* volume, int argc, const char *argv[]) {
 	}
 }
 
-void cmd_grow(Volume* volume, int argc, const char *argv[]) {
+int cmd_grow(Volume* volume, int argc, const char *argv[]) {
 	uint64_t newSize;
 
 	if(argc < 2) {
 		printf("Not enough arguments\n");
-		return;
+		return 1;
 	}
 
-	newSize = 0;
-	sscanf(argv[1], "%" PRId64, &newSize);
+	if(!parse_size(argv[1], &newSize)) {
+		fprintf(stderr, "grow: invalid size\n");
+		return 1;
+	}
 
-	grow_hfs(volume, newSize);
+	if(!grow_hfs(volume, newSize)) {
+		return 1;
+	}
 
-	printf("grew volume: %" PRId64 "\n", newSize);
+	printf("grew volume: %" PRIu64 "\n", newSize);
+	return 0;
 }
 
 void cmd_getattr(Volume* volume, int argc, const char *argv[]) {
@@ -361,9 +535,26 @@ void TestByteOrder()
 int main(int argc, const char *argv[]) {
 	io_func* io;
 	Volume* volume;
+	const char* fvKey = NULL;
 	int status = 0;
 
 	TestByteOrder();
+
+	/* hfsplus <image> -k <key> <command> ...: drop -k <key> so commands see their usual argv. */
+	if(argc >= 3 && strcmp(argv[2], "-k") == 0) {
+		int i;
+
+		if(argc < 5) {
+			fprintf(stderr, "usage: %s <image-file> -k <key> <command> <arguments>\n", argv[0]);
+			return 1;
+		}
+		fvKey = argv[3];
+		for(i = 4; i < argc; i++) {
+			argv[i - 2] = argv[i];
+		}
+		argc -= 2;
+	}
+
 	if(argc >= 3 && (!strcmp(argv[2], "fit") || !strcmp(argv[2], "shrink")))
 		return hfs_fit_command(argc,argv);
 	if(argc >= 3 && strcmp(argv[2], "create") == 0)
@@ -375,21 +566,34 @@ int main(int argc, const char *argv[]) {
 		puts("apple-firmware.hfs-native/1");
 		return 0;
 	}
+	if(argc == 3 && strcmp(argv[2], "capacity") == 0) {
+		int64_t capacity = udifUncompressedCapacity(argv[1], fvKey);
+		if(capacity < 0) {
+			return 1;
+		}
+		printf("%" PRId64 "\n", capacity);
+		return 0;
+	}
 	if(argc >= 3 && (!strcmp(argv[2], "inventory") || !strcmp(argv[2], "extractfiles")))
-		return hfs_manifest_command(argc, argv);
+		return hfs_manifest_command(argc, argv, fvKey);
 	if(argc >= 5 && (strcmp(argv[2], "extractall") == 0 || strcmp(argv[2], "addall") == 0 || strcmp(argv[2], "validateall") == 0)) {
 		int i;
 		for(i = 3; i < argc; i++)
 			if(strcmp(argv[i], "--manifest") == 0)
-				return hfs_manifest_command(argc, argv);
+				return hfs_manifest_command(argc, argv, fvKey);
 	}
 
 	if(argc < 3) {
-		printf("usage: %s <image-file> <create|verify|volname|ls|cat|mv|symlink|mkdir|add|rm|chmod|chown|extract|extractall|rmall|addall|grow|shrink|fit|untar|getattr|debug> <arguments>\n", argv[0]);
+		printf("usage: %s <image-file> (-k <key>) <create|verify|volname|capacity|ls|cat|tar|untar|mv|symlink|mkdir|add|rm|chmod|chown|extract|extractall|rmall|addall|grow|shrink|fit|getattr|debug> <arguments>\n", argv[0]);
+		printf("  (-k <key>): decrypt a FileVault image before opening it\n");
+		printf("  bare HFS+/HFSX and UDIF (DMG) images are detected by content; UDIF images are read-only\n");
+		printf("  capacity: print the UDIF uncompressed disk capacity in bytes (koly trailer)\n");
+		printf("  tar <vol-path> <archive.tar[.gz]|->: archive a subtree (ustar; \"/\" for the full filesystem; .gz suffix writes gzip)\n");
 		printf("  create <size> [-n ASCII-name] [-s|-i] [-b blocksize]: fresh bare HFS+/HFSX\n");
-		printf("  shrink <size>: rebuild a smaller bare HFS+/HFSX image\n");
+		printf("  shrink [size|+buffer]: rebuild a bare HFS+/HFSX image smaller; no size means the minimum that fits\n");
 		printf("  fit TREE --manifest JSON [--size N] [--reserve N] [--maximum N]: plan in memory and write once\n");
 		printf("  verify: read-only native structure/allocation/journal checks\n");
+		printf("  grow <size>: extend the volume in place; sizes accept k/m/g/t\n");
 		printf("  volname: print the volume name as UTF-8, read-only\n");
 		printf("  inventory JSON [--metadata-only]: native metadata and optional logical hashes\n");
 		printf("  extractfiles TREE --request JSON|-: extract {files: [{id, path}]} and return hashes\n");
@@ -400,9 +604,8 @@ int main(int argc, const char *argv[]) {
 		fprintf(stderr, "usage: hfsplus <image-file> volname\n");
 		return 1;
 	}
-	io = strcmp(argv[2], "volname") == 0 ? openFlatFileRO(argv[1]) : openFlatFile(argv[1]);
+	io = openDiskImage(argv[1], fvKey, strcmp(argv[2], "volname") == 0);
 	if(io == NULL) {
-		fprintf(stderr, "error: Cannot open image-file.\n");
 		return 1;
 	}
 
@@ -443,9 +646,11 @@ int main(int argc, const char *argv[]) {
 		} else if(strcmp(argv[2], "addall") == 0) {
 			cmd_addall(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "grow") == 0) {
-			cmd_grow(volume, argc - 2, argv + 2);
+			status = cmd_grow(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "untar") == 0) {
 			status = cmd_untar(volume, argc - 2, argv + 2);
+		} else if(strcmp(argv[2], "tar") == 0) {
+			status = cmd_tar(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "getattr") == 0) {
 			cmd_getattr(volume, argc - 2, argv + 2);
 		} else if(strcmp(argv[2], "debug") == 0) {

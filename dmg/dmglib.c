@@ -20,12 +20,17 @@ int extractDmg(AbstractFile* abstractIn, AbstractFile* abstractOut, int partNum)
 
 	/* reasonable assumption that 2 is the main partition, given that that's usually the case in SPUD layouts */
 	if(partNum < 0) {
-		blkxData = getResourceByKey(resources, "blkx")->data;
+		ResourceData* firstBlkx = getResourceByKey(resources, "blkx")->data;
+		blkxData = firstBlkx;
 		while(blkxData != NULL) {
 			if(strstr(blkxData->name, "Apple_HFS") != NULL) {
 				break;
 			}
 			blkxData = blkxData->next;
+		}
+		if(blkxData == NULL) {
+			/* No Apple_HFS blkx: a whole-disk image converted without a partition map. */
+			blkxData = firstBlkx;
 		}
 	} else {
 		blkxData = getDataByID(getResourceByKey(resources, "blkx"), partNum);
