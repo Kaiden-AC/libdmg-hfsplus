@@ -13,25 +13,40 @@
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
 
-#define AES_set_decrypt_key(in, len, out) (memcpy((out), (in), (len) / 8))
-#define AES_set_encrypt_key(in, len, out) (memcpy((out), (in), (len) / 8))
-
-#define AES_ENCRYPT kCCEncrypt
-#define AES_DECRYPT kCCDecrypt
-
-static inline void AES_cbc_encrypt(const void *in, void *out, size_t len, const AES_KEY *key, const void *iv, uint32_t mode)
-{
-	size_t tmp = 0;
-	CCCrypt(mode, kCCAlgorithmAES128, 0, key, FILEVAULT_CIPHER_KEY_LENGTH, iv, in, len, out, len, &tmp);
-}
-
 #else /* USE_COMMONCRYPTO */
 
 #include <openssl/hmac.h>
-#include <openssl/aes.h>
 #include <openssl/evp.h>
 
 #endif
+
+static void chunkIV(FileVaultInfo* info, uint32_t chunk, unsigned char* digest) {
+	FLIPENDIAN(chunk);
+#ifdef USE_COMMONCRYPTO
+	CCHmac(kCCHmacAlgSHA1, info->hmacKey, sizeof(info->hmacKey), &chunk, sizeof(chunk), digest);
+#else
+	HMAC(EVP_sha1(), info->hmacKey, sizeof(info->hmacKey), (unsigned char*) &chunk, sizeof(chunk), digest, NULL);
+#endif
+}
+
+static void chunkCipher(FileVaultInfo* info, const unsigned char* in, unsigned char* out, size_t len, const unsigned char* iv, int encrypt) {
+#ifdef USE_COMMONCRYPTO
+	size_t moved = 0;
+	CCCrypt(encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES128, 0, info->aesKey, sizeof(info->aesKey), iv, in, len, out, len, &moved);
+#else
+	EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+	int outLen = 0;
+	if(ctx == NULL
+	   || !EVP_CipherInit_ex(ctx, EVP_aes_128_cbc(), NULL, info->aesKey, iv, encrypt)
+	   || !EVP_CIPHER_CTX_set_padding(ctx, 0)
+	   || !EVP_CipherUpdate(ctx, out, &outLen, in, (int) len)
+	   || !EVP_CipherFinal_ex(ctx, out + outLen, &outLen)) {
+		fprintf(stderr, "filevault: AES-CBC failed\n");
+		exit(1);
+	}
+	EVP_CIPHER_CTX_free(ctx);
+#endif
+}
 
 #define CHUNKNO(oft, info) ((uint32_t)((oft)/info->blockSize))
 #define CHUNKOFFSET(oft, info) ((size_t)((oft) - ((off_t)(CHUNKNO(oft, info)) * (off_t)info->blockSize)))
@@ -66,21 +81,9 @@ static void writeChunk(FileVaultInfo* info) {
 	unsigned char buffer[info->blockSize];
 	unsigned char buffer2[info->blockSize];
 	unsigned char msgDigest[FILEVAULT_MSGDGST_LENGTH];
-	uint32_t msgDigestLen;
-	uint32_t myChunk;
 
-	myChunk = info->curChunk;
-
-	FLIPENDIAN(myChunk);
-#ifdef USE_COMMONCRYPTO
-	CCHmac(kCCHmacAlgSHA1, info->hmacKey, sizeof(info->hmacKey), &myChunk, sizeof(uint32_t), msgDigest);
-#else
-	HMAC_Init_ex(info->hmacCTX, NULL, 0, NULL, NULL);
-	HMAC_Update(info->hmacCTX, (unsigned char *) &myChunk, sizeof(uint32_t));
-	HMAC_Final(info->hmacCTX, msgDigest, &msgDigestLen);
-#endif
-
-	AES_cbc_encrypt(info->chunk, buffer, info->blockSize, &(info->aesEncKey), msgDigest, AES_ENCRYPT);
+	chunkIV(info, info->curChunk, msgDigest);
+	chunkCipher(info, info->chunk, buffer, info->blockSize, msgDigest, 1);
 
 	info->file->seek(info->file, (info->curChunk * info->blockSize) + info->dataOffset);
 	info->file->read(info->file, buffer2, info->blockSize);
@@ -94,7 +97,6 @@ static void writeChunk(FileVaultInfo* info) {
 static void cacheChunk(FileVaultInfo* info, uint32_t chunk) {
 	unsigned char buffer[info->blockSize];
 	unsigned char msgDigest[FILEVAULT_MSGDGST_LENGTH];
-	uint32_t msgDigestLen;
 
 	if(chunk == info->curChunk) {
 		return;
@@ -109,17 +111,8 @@ static void cacheChunk(FileVaultInfo* info, uint32_t chunk) {
 
 	info->curChunk = chunk;
 
-	FLIPENDIAN(chunk);
-
-#ifdef USE_COMMONCRYPTO
-	CCHmac(kCCHmacAlgSHA1, info->hmacKey, sizeof(info->hmacKey), &chunk, sizeof(uint32_t), msgDigest);
-#else
-	HMAC_Init_ex(info->hmacCTX, NULL, 0, NULL, NULL);
-	HMAC_Update(info->hmacCTX, (unsigned char *) &chunk, sizeof(uint32_t));
-	HMAC_Final(info->hmacCTX, msgDigest, &msgDigestLen);
-#endif
-
-	AES_cbc_encrypt(buffer, info->chunk, info->blockSize, &(info->aesKey), msgDigest, AES_DECRYPT);
+	chunkIV(info, chunk, msgDigest);
+	chunkCipher(info, buffer, info->chunk, info->blockSize, msgDigest, 0);
 }
 
 size_t fvRead(AbstractFile* file, void* data, size_t len) {
@@ -207,10 +200,6 @@ void fvClose(AbstractFile* file) {
 		cacheChunk(info, 0);
 	}
 
-#ifndef USE_COMMONCRYPTO
-	HMAC_CTX_free(info->hmacCTX);
-#endif
-
 	if(info->headerDirty) {
 		if(info->version == 2) {
 			file->seek(file, 0);
@@ -228,10 +217,6 @@ AbstractFile* createAbstractFileFromFileVault(AbstractFile* file, const char* ke
 	FileVaultInfo* info;
 	AbstractFile* toReturn;
 	uint64_t signature;
-	uint8_t aesKey[16];
-#ifndef USE_COMMONCRYPTO
-	uint8_t hmacKey[20];
-#endif
 
 	int i;
 
@@ -259,24 +244,14 @@ AbstractFile* createAbstractFileFromFileVault(AbstractFile* file, const char* ke
 	for(i = 0; i < 16; i++) {
 		unsigned int curByte;
 		sscanf(&(key[i * 2]), "%02x", &curByte);
-		aesKey[i] = curByte;
+		info->aesKey[i] = curByte;
 	}
 
 	for(i = 0; i < 20; i++) {
 		unsigned int curByte;
 		sscanf(&(key[(16 * 2) + i * 2]), "%02x", &curByte);
-#ifdef USE_COMMONCRYPTO
-		info->
-#endif
-		hmacKey[i] = curByte;
+		info->hmacKey[i] = curByte;
 	}
-
-#ifndef USE_COMMONCRYPTO
-	info->hmacCTX = HMAC_CTX_new();
-	HMAC_Init_ex(info->hmacCTX, hmacKey, sizeof(hmacKey), EVP_sha1(), NULL);
-#endif
-	AES_set_decrypt_key(aesKey, FILEVAULT_CIPHER_KEY_LENGTH * 8, &(info->aesKey));
-	AES_set_encrypt_key(aesKey, FILEVAULT_CIPHER_KEY_LENGTH * 8, &(info->aesEncKey));
 
 	info->dataOffset = info->header.v2.dataOffset;
 	info->dataSize = info->header.v2.dataSize;

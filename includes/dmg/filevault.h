@@ -11,13 +11,6 @@
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
 
-typedef uint8_t AES_KEY[16];
-
-#else /* USE_COMMONCRYPTO */
-
-#include <openssl/hmac.h>
-#include <openssl/aes.h>
-
 #endif /* USE_COMMONCRYPTO */
 
 #define FILEVAULT_CIPHER_KEY_LENGTH	16
@@ -90,13 +83,8 @@ typedef struct FileVaultInfo {
 
 	AbstractFile*	file;
 
-#ifdef USE_COMMONCRYPTO
-	uint8_t		hmacKey[20];
-#else
-	HMAC_CTX*	hmacCTX;
-#endif
-	AES_KEY		aesKey;
-	AES_KEY		aesEncKey;
+	uint8_t		hmacKey[FILEVAULT_MSGDGST_LENGTH];
+	uint8_t		aesKey[FILEVAULT_CIPHER_KEY_LENGTH];
 
 	off_t		offset;
 

@@ -193,7 +193,12 @@ static int catalogCompareCS(BTKey* vLeft, BTKey* vRight) {
   } else if(left->parentID > right->parentID) {
     return 1;
   } else {
-    return FastUnicodeCompare(left->nodeName.unicode, left->nodeName.length, right->nodeName.unicode, right->nodeName.length);
+    uint16_t leftName[255], rightName[255];
+    uint16_t leftLength = left->nodeName.length > 255 ? 255 : left->nodeName.length;
+    uint16_t rightLength = right->nodeName.length > 255 ? 255 : right->nodeName.length;
+    memcpy(leftName, left->nodeName.unicode, leftLength * sizeof(uint16_t));
+    memcpy(rightName, right->nodeName.unicode, rightLength * sizeof(uint16_t));
+    return FastUnicodeCompare(leftName, leftLength, rightName, rightLength);
   }
 }
 
