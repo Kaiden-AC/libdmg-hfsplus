@@ -181,57 +181,184 @@ int add_hfs(Volume* volume, AbstractFile* inFile, const char* outFileName) {
 	return ret;
 }
 
+int writeExtents(RawFile* rawFile);
+
+static void growBitmapSet(unsigned char* bitmap, uint32_t block, int used) {
+	unsigned char mask = (unsigned char)(0x80 >> (block % 8));
+	if(used) {
+		bitmap[block / 8] |= mask;
+	} else {
+		bitmap[block / 8] &= (unsigned char)~mask;
+	}
+}
+
 int grow_hfs(Volume* volume, uint64_t newSize) {
+	HFSPlusVolumeHeader* header;
+	RawFile* allocRaw;
+	HFSPlusForkData* allocFork;
+	uint64_t newBlocks64;
+	uint64_t newMapBytes;
+	uint64_t oldMapBytes;
+	uint64_t newLogicalSize;
+	uint64_t oldLogicalSize;
+	uint32_t blockSize;
+	uint32_t oldTotalBlocks;
 	uint32_t newBlocks;
 	uint32_t blocksToGrow;
-	uint64_t newMapSize;
-	uint64_t i;
-	unsigned char zero;
+	uint32_t oldAllocBlocks;
+	uint32_t requiredAllocBlocks;
+	uint32_t addedAllocBlocks;
+	uint64_t oldFreeBlocks;
+	unsigned char* bitmap = NULL;
+	unsigned char* zeros = NULL;
+	unsigned char zeroByte = 0;
+	uint32_t i;
+	int ok = FALSE;
 
-	zero = 0;
-
-	newBlocks = newSize / volume->volumeHeader->blockSize;
-
-	if(newBlocks <= volume->volumeHeader->totalBlocks) {
-		fprintf(stderr, "grow: cannot shrink volume\n");
+	if(!volume || !volume->volumeHeader || !volume->image) {
+		return FALSE;
+	}
+	header = volume->volumeHeader;
+	blockSize = header->blockSize;
+	if(blockSize == 0) {
 		return FALSE;
 	}
 
-	blocksToGrow = newBlocks - volume->volumeHeader->totalBlocks;
-	newMapSize = newBlocks / 8;
+	oldTotalBlocks = header->totalBlocks;
+	oldFreeBlocks = header->freeBlocks;
+	oldAllocBlocks = header->allocationFile.totalBlocks;
+	oldLogicalSize = header->allocationFile.logicalSize;
 
-	if(volume->volumeHeader->allocationFile.logicalSize < newMapSize) {
-		if(volume->volumeHeader->freeBlocks
-		   < ((newMapSize - volume->volumeHeader->allocationFile.logicalSize) / volume->volumeHeader->blockSize)) {
-			fprintf(stderr, "grow: not enough room to allocate new allocation map blocks\n");
-			return FALSE;
+	if(newSize <= (uint64_t)oldTotalBlocks * blockSize) {
+		fprintf(stderr, "grow: cannot shrink volume\n");
+		return FALSE;
+	}
+	newBlocks64 = newSize / blockSize;
+	if(newBlocks64 <= oldTotalBlocks) {
+		fprintf(stderr, "grow: cannot shrink volume\n");
+		return FALSE;
+	}
+	if(newBlocks64 > UINT32_MAX) {
+		fprintf(stderr, "grow: volume size exceeds HFS+ block limit\n");
+		return FALSE;
+	}
+	newBlocks = (uint32_t)newBlocks64;
+	blocksToGrow = newBlocks - oldTotalBlocks;
+	newMapBytes = ((uint64_t)newBlocks + 7) / 8;
+	oldMapBytes = ((uint64_t)oldTotalBlocks + 7) / 8;
+	requiredAllocBlocks = (uint32_t)((newMapBytes + blockSize - 1) / blockSize);
+	addedAllocBlocks = requiredAllocBlocks > oldAllocBlocks ? requiredAllocBlocks - oldAllocBlocks : 0;
+
+	if(oldLogicalSize < oldMapBytes) {
+		fprintf(stderr, "grow: allocation file does not cover the current volume\n");
+		return FALSE;
+	}
+	/* Newly added blocks are contiguous right after the old last block,
+	 * which held the alternate volume header and becomes free on growth.
+	 * Allocate any new allocation-map blocks from the start of that span;
+	 * this works even when the volume has zero free blocks. */
+	if(addedAllocBlocks > blocksToGrow) {
+		fprintf(stderr, "grow: not enough new space for allocation map blocks\n");
+		return FALSE;
+	}
+	newLogicalSize = oldLogicalSize > newMapBytes ? oldLogicalSize : newMapBytes;
+	if(newLogicalSize > SIZE_MAX) {
+		fprintf(stderr, "grow: allocation map too large\n");
+		return FALSE;
+	}
+
+	/* Build the complete new allocation bitmap before modifying the image. */
+	bitmap = (unsigned char*)calloc(1, (size_t)newLogicalSize);
+	if(bitmap == NULL) {
+		return FALSE;
+	}
+	if(!READ(volume->allocationFile, 0, (size_t)oldMapBytes, bitmap)) {
+		fprintf(stderr, "grow: cannot read allocation bitmap\n");
+		goto done;
+	}
+	/* Bits beyond the old block count in the last byte are padding: clear. */
+	if(oldTotalBlocks % 8 != 0) {
+		bitmap[oldTotalBlocks / 8] &= (unsigned char)(0xFFu << (8 - (oldTotalBlocks % 8)));
+	}
+	/* The old last block held the alternate volume header; it is no longer
+	 * reserved, though it may become an allocation-map block below. */
+	growBitmapSet(bitmap, oldTotalBlocks - 1, FALSE);
+	for(i = 0; i < addedAllocBlocks; i++) {
+		growBitmapSet(bitmap, oldTotalBlocks - 1 + i, TRUE);
+	}
+	/* The new last block is reserved for the relocated alternate header. */
+	growBitmapSet(bitmap, newBlocks - 1, TRUE);
+
+	/* Grow the backing store first so new blocks exist before use. */
+	if(!WRITE(volume->image, (off_t)(newSize - 1), 1, &zeroByte)) {
+		fprintf(stderr, "grow: cannot extend image file\n");
+		goto done;
+	}
+
+	if(addedAllocBlocks > 0) {
+		uint32_t firstNewBlock = oldTotalBlocks - 1;
+		Extent* lastExtent;
+
+		/* Zero the blocks that join the allocation file. */
+		zeros = (unsigned char*)calloc(1, blockSize);
+		if(zeros == NULL) {
+			goto done;
 		}
+		for(i = 0; i < addedAllocBlocks; i++) {
+			if(!WRITE(volume->image, (off_t)(firstNewBlock + i) * blockSize, blockSize, zeros)) {
+				fprintf(stderr, "grow: cannot initialize allocation map blocks\n");
+				goto done;
+			}
+		}
+		free(zeros);
+		zeros = NULL;
 
-		allocate((RawFile*) (volume->allocationFile->data), newMapSize);
+		allocRaw = (RawFile*)volume->allocationFile->data;
+		allocFork = allocRaw->forkData;
+		lastExtent = allocRaw->extents;
+		while(lastExtent != NULL && lastExtent->next != NULL) {
+			lastExtent = lastExtent->next;
+		}
+		if(lastExtent != NULL && lastExtent->startBlock + lastExtent->blockCount == firstNewBlock) {
+			lastExtent->blockCount += addedAllocBlocks;
+		} else {
+			Extent* extent = (Extent*)malloc(sizeof(Extent));
+			if(extent == NULL) {
+				goto done;
+			}
+			extent->startBlock = firstNewBlock;
+			extent->blockCount = addedAllocBlocks;
+			extent->next = NULL;
+			if(lastExtent != NULL) {
+				lastExtent->next = extent;
+			} else {
+				allocRaw->extents = extent;
+			}
+		}
+		if(!writeExtents(allocRaw)) {
+			goto done;
+		}
+		allocFork->totalBlocks = oldAllocBlocks + addedAllocBlocks;
+		allocFork->logicalSize = newLogicalSize;
+	} else {
+		header->allocationFile.logicalSize = newLogicalSize;
 	}
 
-	/* unreserve last block */
-	setBlockUsed(volume, volume->volumeHeader->totalBlocks - 1, 0);
-	/* don't need to increment freeBlocks because we will allocate another alternate volume header later on */
+	header->totalBlocks = newBlocks;
+	header->freeBlocks = (uint32_t)(oldFreeBlocks + blocksToGrow - addedAllocBlocks);
 
-	/* "unallocate" the new blocks */
-	for(i = ((volume->volumeHeader->totalBlocks / 8) + 1); i < newMapSize; i++) {
-		ASSERT(WRITE(volume->allocationFile, i, 1, &zero), "WRITE");
+	if(!WRITE(volume->allocationFile, 0, (size_t)newLogicalSize, bitmap)) {
+		fprintf(stderr, "grow: cannot write allocation bitmap\n");
+		goto done;
 	}
-
-	/* grow backing store size */
-	ASSERT(WRITE(volume->image, newSize - 1, 1, &zero), "WRITE");
-
-	/* write new volume information */
-	volume->volumeHeader->totalBlocks = newBlocks;
-	volume->volumeHeader->freeBlocks += blocksToGrow;
-
-	/* reserve last block */
-	setBlockUsed(volume, volume->volumeHeader->totalBlocks - 1, 1);
 
 	updateVolume(volume);
+	ok = TRUE;
 
-	return TRUE;
+done:
+	free(zeros);
+	free(bitmap);
+	return ok;
 }
 
 void removeAllInFolder(HFSCatalogNodeID folderID, Volume* volume, const char* parentName) {
